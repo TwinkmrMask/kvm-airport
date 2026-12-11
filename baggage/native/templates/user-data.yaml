@@ -1,0 +1,12 @@
+#cloud-config
+autoinstall:
+  version: 1
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  identity:
+    hostname: @@HOSTNAME@@
+    username: @@USERNAME@@
+    password: '@@PASSWORD_HASH@@'
+  shutdown: poweroff
+
