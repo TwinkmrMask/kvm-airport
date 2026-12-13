@@ -223,7 +223,7 @@ SEED="$OUT_DIR/$NAME-seed.iso"
 CIDATA_FILES=( "$USER_DATA" "$META_DATA" )
 if [[ -n "$NETCFG" ]]; then CIDATA_FILES+=( "$NETCFG" ); fi
 
-build_seed_iso "$SEED" "${CIDATA_FILES[@]}"
+build_seed_iso "$SEED" "${CIDATA_FILES[@]}" || die "failed to build seed ISO: $SEED"
 say "cidata contents: ${CIDATA_FILES[*]}"
 say "seed built: $SEED"
 echo "OK: $SEED"

@@ -6,15 +6,16 @@ command-line flags, and the toolkit produces everything needed to install the
 OS without any interaction: the answer file, the seed ISO, the VM itself, and
 the post-installation handover.
 
-The design goal is **one pipeline for every OS family**. Ubuntu, Debian and
-RHEL are implemented; Windows is planned as an additional "counter" behind
-the same interface.
+The design goal is **one pipeline for every OS family**. The Ubuntu counter is open.
+Customs also recognises Debian and RHEL, and the tower has a route for
+each, but neither answer generator ships yet. Windows is planned as an
+additional counter behind the same interface.
 
 ## How it works
 
 The pipeline is layered, and each layer has a single responsibility:
 
-```
+```text
               +----------------+
  one command->|  dispatcher.sh |  the flight dispatcher:
               | (dispatch desk)|  runs the whole pipeline
@@ -47,19 +48,18 @@ The pipeline is layered, and each layer has a single responsibility:
 ```
 
 - **`dispatcher.sh`** — the top-level orchestrator. One command runs the
-  whole flight: it detects the OS family, prepares the boot ISO (taken from
-  a local cache and, when the target version needs it, remastered with a
-  legacy installer cmdline), renders the seed, creates and runs the VM, and
-  waits for the landing. Per-piece scripts below stay usable on their own.
-- **`autoinstall.sh`** — inspects an ISO and reports which OS family it
+  whole flight. It checks the configuration first, sends the ISO through
+  customs, gets a boarding pass from the tower, prepares the boot ISO and
+  calls the runway. The user deals with the dispatch desk, not with each
+  service in turn.
+- **`baggage/autoinstall.sh`** — inspects an ISO and reports which OS family it
   belongs to. It knows nothing else, and that is on purpose.
-- **`native/answer.sh`** — the dispatcher. It routes an installation request
-  to the right generator based on the family, forwarding all remaining flags
-  as-is.
-- **`native/gen-answers/`** — family-specific generators. Each renders an
+- **`baggage/native/answer.sh`** — the tower. It routes the request to the
+  right counter, then packs the answer and its baggage into the seed ISO.
+- **`baggage/native/gen-answers/`** — family-specific generators. Each renders an
   answer file from a common set of flags: hostname, password hash, static
   network configuration, extra packages.
-- **`iso-patch.sh`** — remasters an installer ISO when its version needs a
+- **`baggage/native/iso-patch.sh`** — remasters an installer ISO when its version needs a
   legacy kernel cmdline (Ubuntu 20.04.x is the first such case). Patched ISOs
   are cached, so the remaster happens once per ISO, not once per VM.
 - **`vm.sh`** — the runway. It is OS-agnostic: it accepts any installer ISO
@@ -70,12 +70,14 @@ The pipeline is layered, and each layer has a single responsibility:
 
 Every answer file must end the installation with a poweroff (Ubuntu:
 `shutdown: poweroff`). This makes the VM state observable from the outside:
-when `virsh domstate` reports `shut off`, the installation has finished. The
+when `virsh domstate` reports `shut off`, the runway has its signal. The
 runway then detaches the CD-ROMs so the next boot cannot fall back into the
 installer, and starts the system from disk.
 
 This is what keeps the pipeline scriptable end to end — no parsing of
-installer logs, no watching a console.
+installer logs, no watching a console. A landing is not a login test,
+though. `OK: vm-01` means the dispatcher finished its work. Log in on the
+console, or over SSH if enabled, to check the installed guest.
 
 ## Quick start
 
@@ -88,38 +90,19 @@ sudo ./dispatcher.sh --auto -n vm-01 \
     -i 192.168.122.10/24 -g 192.168.122.1
 ```
 
-The dispatcher does the rest: detects the family, renders the seed,
-runs the runway and waits for the landing. Boot ISOs and generated seeds
-are cached under `seeds/`, so repeated runs reuse them instead of
-re-downloading and re-rendering.
+`-P` takes the guest user's password, not a hash. There is no separate
+hashing step and no helper to run first. If you do not want the password
+in your Bash history, read it with `read -rs -p 'Guest password: ' guest_pw`
+and use `-P "$guest_pw"` in the command above. Unset `guest_pw` afterwards.
+The value is still passed as a command-line argument.
 
-The same pipeline, run piece by piece (handy for debugging or when the
-dispatcher is too much):
+The dispatcher does the rest. Boot ISOs can be reused; the boarding pass
+belongs to this VM and is removed after a successful run.
 
-```bash
-# 1. Generate the seed ISO for a VM
-./native/answer.sh -s /media/isos/ubuntu-24.04-live-server-amd64.iso \
-                   -n vm-01 \
-                   -p '$6$...' \
-                   -i 192.168.122.10/24 -g 192.168.122.1 \
-                   -P ./native/packages
-
-# 2. Create the VM, install, detach media, boot from disk
-sudo ./vm.sh --auto -n vm-01 \
-    -s /media/isos/ubuntu-24.04-live-server-amd64.iso \
-    -e ./seeds/vm-01-seed.iso \
-    --vcpus 2 --memory 4096 --disk-size 25
-```
-
-And the very first, fully manual run — the simplest way to verify that the
-VM hardware is assembled and boots correctly:
-
-```bash
-# Manual mode: create the VM with the installer ISO and stay in the console
-sudo ./vm.sh --manual -n vm-01 \
-    -s /media/isos/ubuntu-24.04-live-server-amd64.iso \
-    --vcpus 2 --memory 4096 --disk-size 25
-```
+If the installation appears to stall, leave the dispatcher and the VM
+running. Open the same libvirt connection in virt-manager, select `vm-01`
+and open its console. You can see what the installer is waiting for without
+restarting the flight or switching to `--manual`.
 
 ## vm.sh
 
@@ -182,15 +165,15 @@ The pipeline is built to work without internet access:
 
 The seed ISO is a **boarding pass**: it is printed per-VM at generation time
 (its `instance-id` embeds a fresh UUID), used exactly once, and is not
-needed after installation. Delete it once the VM has booted successfully —
-the pipeline is reproducible from flags, not from artifacts.
+needed after installation. The dispatcher removes it after a successful run and
+keeps it if the runway fails. The pipeline is reproducible from flags,
+not from artifacts.
 
-`native/packages/` and `native/templates/` hold everything that travels
-*into* the VM:
+Baggage is what travels *into* the VM:
 
-- `native/packages/` — files grafted into the ISO, installed by post-install
+- a local package directory — files grafted into the ISO, installed by post-install
   scripts (deb packages for the Ubuntu counter, and so on);
-- `native/templates/` — custom user-data templates (selected with `-t`).
+- `baggage/native/templates/` — custom user-data templates (selected with `-t`).
 
 Generators are only allowed to load baggage described in their usage.
 Cross-family baggage would live in separate per-family directories rather
@@ -198,20 +181,20 @@ than one mixed pile.
 
 ## Adding a new OS family
 
-Adding a family means three small, local changes — the seed ISO mechanics,
-the VM lifecycle and the success contract stay untouched:
+A new counter needs an answer generator, a route from the tower and a
+family name from customs:
 
-1. **A generator** in `native/gen-answers/` that renders the family's answer
+1. **A generator** in `baggage/native/gen-answers/` that renders the family's answer
    file (kickstart for RHEL, preseed for Debian, `autounattend.xml` for
    Windows).
-2. **One mapping line** in `native/answer.sh`:
+2. **One mapping line** in `baggage/native/answer.sh`:
    `windows) GEN=.../gen-windows-answer.sh ;;`
-3. **One detection branch** in `autoinstall.sh` (kickstart markers,
+3. **One detection branch** in `baggage/autoinstall.sh` (installer markers,
    `install.wim`, ...).
 
-Differences between families are hidden inside their generators. Windows is
-the only case with extra runway requirements (`--uefi` plus vTPM for Windows
-11), which is already anticipated as a flag.
+Differences between families are hidden inside their generators. For a family that customs already
+recognises and the tower already routes, start with the missing generator.
+The runway already has `--uefi` and `--tpm` for the planned Windows counter.
 
 ## Project dictionary
 
@@ -221,34 +204,33 @@ The project name comes from an airport analogy that fits the design:
 |---|---|
 | terminal | the project root |
 | dispatch desk | `dispatcher.sh`, the flight dispatcher — runs the whole pipeline |
-| tower | `native/answer.sh`, the request dispatcher |
-| customs | `autoinstall.sh`, the ISO gate |
-| refit | `iso-patch.sh`, remasters an installer ISO when a version needs a legacy cmdline |
-| counters | `native/gen-answers/`, family-specific generators |
-| baggage | `native/packages/`, `native/templates/` — files that travel into the VM |
+| tower | `baggage/native/answer.sh`, the request dispatcher |
+| customs | `baggage/autoinstall.sh`, the ISO gate |
+| refit | `baggage/native/iso-patch.sh`, remasters an installer ISO when a version needs a legacy cmdline |
+| counters | `baggage/native/gen-answers/`, family-specific generators |
+| baggage | local packages and templates — files that travel into the VM |
 | boarding pass | the seed ISO, printed once per VM |
 | runway | `vm.sh`, VM creation and installation |
 | landing | the installer powering off — the success contract |
 
 ## Project structure
 
-```
+```text
 kvm-airport/
-├── dispatcher.sh          # one command for the whole flight
-├── vm.sh                  # the runway: create VM, install, hand over
-├── autoinstall.sh         # detect OS family from an ISO
-├── iso-patch.sh           # remaster installer ISOs (legacy cmdline)
-├── flights/               # (optional) JSON configs of VMs, one per "flight"
-├── native/
-│   ├── answer.sh          # dispatch to the right generator
-│   ├── gen-answers/       # family-specific answer generators
-│   │   ├── gen-debian-answer.sh
-│   │   ├── gen-rhel-answer.sh
-│   │   └── gen-ubuntu-answer.sh
-│   ├── packages/          # baggage: files loaded into seed ISOs
-│   └── templates/         # baggage: user-data templates
-└── seeds/                 # generated seed ISOs (one-shot artifacts)
-    └── .boot/             # cached (and remastered) installer ISOs
+├── dispatcher.sh                 # one command for the whole flight
+├── vm.sh                         # the runway: create VM, install, hand over
+├── baggage/
+│   ├── autoinstall.sh            # customs: detect the OS family
+│   └── native/
+│       ├── answer.sh             # the tower: route the request, pack the seed
+│       ├── gen-answers/
+│       │   └── gen-ubuntu-answer.sh
+│       ├── gen-networks/         # detect the network stack, render its config
+│       ├── iso-patch.sh          # refit an installer ISO when needed
+│       └── templates/            # user-data and meta-data templates
+├── tests/                        # Bats tests
+└── seeds/                        # generated at runtime, not part of the clone
+    └── .boot/                    # cached boot ISOs
 ```
 
 ## Roadmap
