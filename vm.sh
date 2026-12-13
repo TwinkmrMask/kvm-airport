@@ -288,9 +288,9 @@ action_auto() {
     --name "$NAME"
     --vcpus "$VCPUS"
     --memory "$MEMORY"
-    --disk "path=$disk,format=qcow2,size=$DISK_SIZE,boot.order=3"
-    --disk "path=$iso,device=cdrom,boot.order=1"
-    --disk "path=$seed,device=cdrom,boot.order=2"
+    --disk "path=$disk,format=qcow2,size=$DISK_SIZE"
+    --cdrom "$iso"
+    --disk "path=$seed,device=cdrom"
     --network "$NETWORK"
     --graphics spice
     --console pty,target_type=serial
