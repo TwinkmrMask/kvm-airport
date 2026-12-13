@@ -15,10 +15,15 @@ the same interface.
 The pipeline is layered, and each layer has a single responsibility:
 
 ```
-             +----------------+
-   ISO ----> |  autoinstall.sh|  detect the OS family
-             |    (customs)   |  -> "ubuntu" / "rhel" / ...
-             +--------+-------+
+              +----------------+
+ one command->|  dispatcher.sh |  the flight dispatcher:
+              | (dispatch desk)|  runs the whole pipeline
+              +--------+-------+  step by step
+                       |
+             +---------v-------+
+   ISO ----> |  autoinstall.sh |  detect the OS family
+             |    (customs)    |  -> "ubuntu" / "rhel" / ...
+             +--------+--------+
                       |
              +--------v-------+
   flags ---> |    answer.sh   |  route the request to the
@@ -41,6 +46,11 @@ The pipeline is layered, and each layer has a single responsibility:
              +----------------+  off, detach the media, boot from disk
 ```
 
+- **`dispatcher.sh`** — the top-level orchestrator. One command runs the
+  whole flight: it detects the OS family, prepares the boot ISO (taken from
+  a local cache and, when the target version needs it, remastered with a
+  legacy installer cmdline), renders the seed, creates and runs the VM, and
+  waits for the landing. Per-piece scripts below stay usable on their own.
 - **`autoinstall.sh`** — inspects an ISO and reports which OS family it
   belongs to. It knows nothing else, and that is on purpose.
 - **`native/answer.sh`** — the dispatcher. It routes an installation request
@@ -49,10 +59,12 @@ The pipeline is layered, and each layer has a single responsibility:
 - **`native/gen-answers/`** — family-specific generators. Each renders an
   answer file from a common set of flags: hostname, password hash, static
   network configuration, extra packages.
-- **`vm.sh`** — the runway and the main entry point of the project. It is
-  OS-agnostic: it accepts any installer ISO and any seed ISO, attaches them
-  as two CD-ROMs with an explicit boot order, and drives the installation
-  lifecycle.
+- **`iso-patch.sh`** — remasters an installer ISO when its version needs a
+  legacy kernel cmdline (Ubuntu 20.04.x is the first such case). Patched ISOs
+  are cached, so the remaster happens once per ISO, not once per VM.
+- **`vm.sh`** — the runway. It is OS-agnostic: it accepts any installer ISO
+  and any seed ISO, attaches them as two CD-ROMs with an explicit boot
+  order, and drives the installation lifecycle.
 
 ### The success contract
 
@@ -67,17 +79,22 @@ installer logs, no watching a console.
 
 ## Quick start
 
-The recommended first run is a manual one — it is the simplest way to verify
-that the VM hardware is assembled and boots correctly:
+The recommended first run is one command through the dispatcher:
 
 ```bash
-# Manual mode: create the VM with the installer ISO and stay in the console
-sudo ./vm.sh --manual -n vm-01 \
+sudo ./dispatcher.sh --auto -n vm-01 \
     -s /media/isos/ubuntu-24.04-live-server-amd64.iso \
-    --vcpus 2 --memory 4096 --disk-size 25
+    -P '<user password>' \
+    -i 192.168.122.10/24 -g 192.168.122.1
 ```
 
-The full unattended pipeline:
+The dispatcher does the rest: detects the family, renders the seed,
+runs the runway and waits for the landing. Boot ISOs and generated seeds
+are cached under `seeds/`, so repeated runs reuse them instead of
+re-downloading and re-rendering.
+
+The same pipeline, run piece by piece (handy for debugging or when the
+dispatcher is too much):
 
 ```bash
 # 1. Generate the seed ISO for a VM
@@ -94,10 +111,20 @@ sudo ./vm.sh --auto -n vm-01 \
     --vcpus 2 --memory 4096 --disk-size 25
 ```
 
+And the very first, fully manual run — the simplest way to verify that the
+VM hardware is assembled and boots correctly:
+
+```bash
+# Manual mode: create the VM with the installer ISO and stay in the console
+sudo ./vm.sh --manual -n vm-01 \
+    -s /media/isos/ubuntu-24.04-live-server-amd64.iso \
+    --vcpus 2 --memory 4096 --disk-size 25
+```
+
 ## vm.sh
 
-`vm.sh` is the main entry point of the project: it creates the virtual
-machine and drives it through the installation lifecycle.
+`vm.sh` creates the virtual machine and drives it through the installation
+lifecycle.
 
 Three modes:
 
@@ -139,6 +166,17 @@ A config example:
   "timeout": 3600
 }
 ```
+
+## Notes on restricted networks
+
+The pipeline is built to work without internet access:
+
+- The Ubuntu generator zeroes `APT::Periodic` settings
+  (`/etc/apt/apt.conf.d/20auto-upgrades`) in `late-commands`, so the
+  installer's post-install step never stalls on downloading security
+  updates — an important property for offline and air-gapped environments.
+- Installer ISOs are cached locally after the first use; a remastered
+  (legacy-cmdline) boot ISO is cached as well and only rebuilt when missing.
 
 ## The seed ISO and baggage
 
@@ -182,8 +220,10 @@ The project name comes from an airport analogy that fits the design:
 | Term | Meaning |
 |---|---|
 | terminal | the project root |
+| dispatch desk | `dispatcher.sh`, the flight dispatcher — runs the whole pipeline |
 | tower | `native/answer.sh`, the request dispatcher |
 | customs | `autoinstall.sh`, the ISO gate |
+| refit | `iso-patch.sh`, remasters an installer ISO when a version needs a legacy cmdline |
 | counters | `native/gen-answers/`, family-specific generators |
 | baggage | `native/packages/`, `native/templates/` — files that travel into the VM |
 | boarding pass | the seed ISO, printed once per VM |
@@ -194,8 +234,10 @@ The project name comes from an airport analogy that fits the design:
 
 ```
 kvm-airport/
-├── vm.sh                  # main entry point: create VM, install, hand over
+├── dispatcher.sh          # one command for the whole flight
+├── vm.sh                  # the runway: create VM, install, hand over
 ├── autoinstall.sh         # detect OS family from an ISO
+├── iso-patch.sh           # remaster installer ISOs (legacy cmdline)
 ├── flights/               # (optional) JSON configs of VMs, one per "flight"
 ├── native/
 │   ├── answer.sh          # dispatch to the right generator
@@ -206,7 +248,15 @@ kvm-airport/
 │   ├── packages/          # baggage: files loaded into seed ISOs
 │   └── templates/         # baggage: user-data templates
 └── seeds/                 # generated seed ISOs (one-shot artifacts)
+    └── .boot/             # cached (and remastered) installer ISOs
 ```
+
+## Roadmap
+
+- Network selection on the dispatcher level: `--net SPEC` (pass-through of
+  `vm.sh --network`) and `--dhcp`, with validation so that DHCP and static
+  addressing cannot be requested at the same time.
+- The Windows counter behind the same interface (`autounattend.xml`).
 
 ## License
 
