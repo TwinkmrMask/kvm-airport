@@ -161,10 +161,9 @@ check() {
             found_root=""
             probed=""
             for cand in \
-                "$mnt/casper/installer.squashfs" \
-                "$mnt/casper/filesystem.squashfs" \
-                "$mnt/live/filesystem.squashfs" \
-                "$mnt/LiveOS/squashfs.img"; do
+                "$mnt"/casper/*.squashfs \
+                "$mnt"/live/*.squashfs \
+                "$mnt"/LiveOS/squashfs.img; do
                 [[ -f "$cand" ]] || continue
                 sq="$(mktemp -d)"
                 if ! mount_retry "$cand" "$sq"; then
@@ -184,7 +183,7 @@ check() {
 
             if [[ -z "$found_root" ]]; then
                 say "probed (no subiquity): ${probed:-none}"
-                die "native autoinstall NOT supported: subiquity not found in \"$info\" (old Ubiquity installer)"
+                die "cannot confirm native autoinstall support: subiquity not found in inspected squashfs images of \"$info\""
             fi
 
             ver="$(printf '%s\n' "$info" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)"

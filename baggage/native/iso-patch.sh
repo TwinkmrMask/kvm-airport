@@ -2,182 +2,351 @@
 #
 # baggage/native/iso-patch.sh — boot-line patcher of kvm-airport.
 #
-# Adds 'autoinstall' to the kernel command line of an Ubuntu live-server
-# ISO. Without this keyword subiquity detects the autoinstall config but
-# stops at the interactive confirmation prompt:
-#     'Continue with autoinstall installation?'
-# waiting for Enter — a blocker for a fully unattended pipeline.
+# Adds the standalone "autoinstall" kernel parameter to Ubuntu live
+# installer entries in:
+#   boot/grub/*.cfg       (searched recursively)
+#   isolinux/*.cfg        (searched recursively, when present)
 #
-# What is patched:
-#   - isolinux/*.cfg : 'append ...' lines  (BIOS boot)
-#   - boot/grub/grub.cfg : 'linux ...' lines (UEFI boot)
-# 'autoinstall' is inserted BEFORE the '---' separator, so it lands in
-# the installer environment cmdline, not in the installed system's.
+# The parameter is inserted before "---", or appended when the
+# separator is absent. Existing kernel parameters are preserved.
 #
-# The result is a remastered COPY; the original ISO is never modified.
-# A remastered ISO is cached and reused while it is newer than the
-# source ISO.
+# The original ISO is never modified.
+# xorriso imports the original ISO, replaces configuration files,
+# and replays its boot equipment instead of assuming an ISOLINUX
+# or EFI image layout.
 #
-# stdout contract: exactly one line "OK: <path-to-remastered-iso>".
+# stdout contract: exactly one line:
+#   OK: <path-to-remastered-iso>
+#
 # Diagnostics go to stderr.
 
-set -uo pipefail
+set -euo pipefail
 
-die(){ echo "ERROR: $*" >&2; exit 1; }
-say(){ echo "$*" >&2; }
+die() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
 
-usage(){
-    cat <<EOF
-iso-patch.sh — add 'autoinstall' to the kernel cmdline of an Ubuntu ISO
+say() {
+    printf '%s\n' "$*" >&2
+}
+
+usage() {
+    cat <<'EOF'
+iso-patch.sh — add "autoinstall" to Ubuntu installer boot entries
 
 Usage:
   sudo iso-patch.sh -i SOURCE.iso -o REMASTERED.iso [-f]
 
-  -i PATH    source Ubuntu live-server ISO (not modified)
-  -o PATH    remastered ISO to produce (cached: reused if newer than
-             the source)
-  -f         force remaster even if the cache is up to date
-  -h|--help  this help
+  -i PATH    source Ubuntu live-server ISO; never modified
+  -o PATH    remastered ISO to produce
+  -f         force remaster instead of reusing the cache
+  -h|--help  show this help
 
-stdout contract: "OK: <path>"
+Requires:
+  xorriso, mount, umount, awk, find, md5sum, readlink
+
+The cache is reused only when the output is newer than both the
+source ISO and this script.
+
+stdout contract:
+  OK: <path>
 EOF
     exit 0
 }
 
-need_arg(){ [[ $# -ge 2 ]] || die "flag $1 requires an argument (see --help)"; }
-
-# patch_boot_file FILE FORMAT  (FORMAT: grub | isolinux)
-# Inserts ' autoinstall' before the ' ---' separator (so it stays in the
-# installer environment cmdline); appends at the end when there is no
-# separator. Idempotent: lines already containing 'autoinstall' are
-# skipped. Reports 'patched' only when the file actually changed.
-patch_boot_file() {
-    local f="$1" fmt="$2"
-    [[ -f "$f" ]] || return 0
-    awk -v fmt="$fmt" '
-    {
-        line = $0
-        if (line !~ /autoinstall/) {
-            if (fmt == "grub" && line ~ /^[[:space:]]*linux[[:space:]]/ && line ~ /casper\/vmlinuz/) {
-                if (match(line, / +---/)) sub(/ +---/, " autoinstall ---", line)
-                else line = line " autoinstall"
-            } else if (fmt == "isolinux" && line ~ /^[[:space:]]*append[[:space:]]/) {
-                if (match(line, / +---/)) sub(/ +---/, " autoinstall ---", line)
-                else if (line ~ /initrd=/) line = line " autoinstall"
-            }
-        }
-        print line
-    }' "$f" > "$f.patched"
-    # 'patched' only if the keyword really landed in the result
-    if grep -q 'autoinstall' "$f.patched"; then
-        mv "$f.patched" "$f"
-        say "patched ($fmt): $f"
-    else
-        rm -f "$f.patched"
-        say "no change ($fmt): $f"
-    fi
+need_arg() {
+    [[ $# -ge 2 && -n "$2" ]] \
+        || die "flag $1 requires an argument (see --help)"
 }
 
-# --- CLI -----------------------------------------------------------------------------------
-
-ISO="" OUT="" FORCE="no"
+ISO=""
+OUT=""
+FORCE=no
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -i) need_arg "$@"; ISO="$2"; shift 2 ;;
-        -o) need_arg "$@"; OUT="$2"; shift 2 ;;
-        -f) FORCE="yes"; shift ;;
-        -h|--help) usage ;;
-        *) die "unknown argument: $1 (see --help)" ;;
+        -i)
+            need_arg "$@"
+            ISO="$2"
+            shift 2
+            ;;
+        -o)
+            need_arg "$@"
+            OUT="$2"
+            shift 2
+            ;;
+        -f)
+            FORCE=yes
+            shift
+            ;;
+        -h|--help)
+            usage
+            ;;
+        *)
+            die "unknown argument: $1 (see --help)"
+            ;;
     esac
 done
 
 [[ -n "$ISO" ]] || die "-i SOURCE.iso is required"
 [[ -f "$ISO" ]] || die "source ISO not found: $ISO"
 [[ -n "$OUT" ]] || die "-o REMASTERED.iso is required"
-[[ "$ISO" -ef "$OUT" ]] && die "-o must differ from -i"
 
-# cache: reuse the remastered ISO while it is newer than the source
-if [[ -f "$OUT" && "$FORCE" != "yes" && "$OUT" -nt "$ISO" ]]; then
+for cmd in xorriso mount umount awk find md5sum readlink; do
+    command -v "$cmd" >/dev/null 2>&1 \
+        || die "required command not found: $cmd"
+done
+
+ISO="$(readlink -f -- "$ISO")" \
+    || die "cannot resolve source ISO path"
+
+SCRIPT="$(readlink -f -- "${BASH_SOURCE[0]}")" \
+    || die "cannot resolve script path"
+
+OUT_DIR="$(dirname -- "$OUT")"
+OUT_NAME="$(basename -- "$OUT")"
+
+[[ "$OUT_NAME" != "." && "$OUT_NAME" != ".." ]] \
+    || die "-o must name an output ISO file"
+
+mkdir -p -- "$OUT_DIR"
+OUT_DIR="$(cd -- "$OUT_DIR" && pwd -P)"
+OUT="$OUT_DIR/$OUT_NAME"
+
+[[ ! -d "$OUT" ]] || die "output path is a directory: $OUT"
+[[ "$ISO" != "$OUT" ]] || die "-o must differ from -i"
+
+if [[ -e "$OUT" && "$ISO" -ef "$OUT" ]]; then
+    die "-o must differ from -i"
+fi
+
+if [[ -s "$OUT" &&
+      "$FORCE" != yes &&
+      "$OUT" -nt "$ISO" &&
+      "$OUT" -nt "$SCRIPT" ]]; then
     say "remastered ISO is up to date: $OUT"
-    echo "OK: $OUT"
+    printf 'OK: %s\n' "$OUT"
     exit 0
 fi
 
-[[ $EUID -eq 0 ]] || die "extraction uses a loop mount; run as root or with sudo"
+[[ $EUID -eq 0 ]] \
+    || die "reading the ISO uses a loop mount; run with sudo"
+
+work=""
+stage=""
+mnt=""
+mounted=no
+
+cleanup() {
+    local rc=$?
+    trap - EXIT
+
+    if [[ "$mounted" == yes ]]; then
+        if umount "$mnt"; then
+            mounted=no
+        else
+            say "WARNING: cannot unmount: $mnt"
+            say "WARNING: temporary directory kept: $work"
+            [[ "$rc" -ne 0 ]] || rc=1
+        fi
+    fi
+
+    # Never recursively remove a directory with a mounted source ISO.
+    if [[ "$mounted" == no && -n "$work" ]]; then
+        rm -rf -- "$work" \
+            || say "WARNING: cannot remove temporary directory: $work"
+    fi
+
+    if [[ -n "$stage" ]]; then
+        rm -rf -- "$stage" \
+            || say "WARNING: cannot remove staging directory: $stage"
+    fi
+
+    exit "$rc"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
-
-# --- extract the ISO tree -------------------------------------------------------------------
-
 mnt="$work/mnt"
-mkdir -p "$mnt"
-mounted=no
+mkdir -p -- "$mnt" "$work/changes"
+
 for attempt in 1 2 3; do
-    if mount -o loop,ro "$ISO" "$mnt" 2>/dev/null; then mounted=yes; break; fi
+    if mount -o loop,ro "$ISO" "$mnt" 2>/dev/null; then
+        mounted=yes
+        break
+    fi
     say "mount attempt $attempt/3 failed for: $ISO"
     sleep 1
 done
+
 [[ "$mounted" == yes ]] || die "cannot loop-mount: $ISO"
 
-say "extracting the ISO tree (~1GB, be patient)"
-mkdir -p "$work/tree"
-cp -a "$mnt/." "$work/tree/"
-umount "$mnt" || say "WARNING: umount failed for the source ISO"
+declare -a MAP_ARGS=()
+declare -a PATCHED_PATHS=()
+BOOT_FILES=0
 
-# --- patch boot entries ---------------------------------------------------------------------
+# Returns:
+#   0: at least one installer entry was processed
+#   3: no matching installer entries in this file
+# Other failures are fatal.
+#
+# Only active GRUB linux/linuxefi lines and ISOLINUX append lines
+# referring to casper are modified. Comments are not counted.
+patch_boot_file() {
+    local src="$1"
+    local rel="$2"
+    local fmt="$3"
+    local dst="$work/changes/$rel"
+    local rc
 
-patched=no
-for f in "$work/tree"/isolinux/*.cfg; do
-    if grep -q 'casper/vmlinuz' "$f" 2>/dev/null; then
-        patch_boot_file "$f" isolinux
-        patched=yes
+    mkdir -p -- "$(dirname -- "$dst")"
+
+    if awk -v fmt="$fmt" '
+        function is_target(s) {
+            if (fmt == "grub") {
+                return (s ~ /^[[:space:]]*linux(efi)?[[:space:]]+/ && s ~ /\/casper\/vmlinuz([[:space:]]|$)/)
+            }
+
+            return (s ~ /^[[:space:]]*append[[:space:]]+/ && s ~ /casper\//)
+        }
+
+        {
+            line = $0
+
+            if (is_target(line)) {
+                entries++
+
+                if (line !~ /(^|[[:space:]])autoinstall([[:space:]]|$)/) {
+                    if (line ~ /[[:space:]]+---([[:space:]]|$)/) {
+                        sub(/[[:space:]]+---/, " autoinstall ---", line)
+                    } else {
+                        line = line " autoinstall"
+                    }
+                }
+
+                if (line !~ /(^|[[:space:]])autoinstall([[:space:]]|$)/) {
+                    bad = 1
+                }
+            }
+
+            print line
+        }
+
+        END {
+            if (bad) exit 4
+            if (!entries) exit 3
+        }
+    ' "$src" > "$dst"; then
+        :
+    else
+        rc=$?
+        rm -f -- "$dst"
+
+        if [[ "$rc" -eq 3 ]]; then
+            return 0
+        fi
+
+        die "cannot patch or verify boot configuration: $rel"
     fi
+
+    BOOT_FILES=$((BOOT_FILES + 1))
+
+    MAP_ARGS+=(-map "$dst" "/$rel")
+    PATCHED_PATHS+=("$rel")
+
+    say "verified ($fmt): $rel"
+}
+
+say "reading boot configuration from the source ISO"
+
+# Build a file list explicitly so a find failure is not hidden in
+# a process substitution.
+for rel_dir in boot/grub isolinux; do
+    [[ -d "$mnt/$rel_dir" ]] || continue
+
+    case "$rel_dir" in
+        boot/grub) fmt=grub ;;
+        isolinux)  fmt=isolinux ;;
+    esac
+
+    find "$mnt/$rel_dir" -type f -name '*.cfg' -print0 \
+        > "$work/config-list" \
+        || die "cannot enumerate configuration files: $rel_dir"
+
+    while IFS= read -r -d '' src; do
+        rel="${src#"$mnt"/}"
+        patch_boot_file "$src" "$rel" "$fmt"
+    done < "$work/config-list"
 done
-for f in "$work/tree"/boot/grub/grub.cfg; do
-    if grep -q 'casper/vmlinuz' "$f" 2>/dev/null; then
-        patch_boot_file "$f" grub
-        patched=yes
-    fi
-done
-[[ "$patched" == yes ]] || die "no boot entries found to patch (not an Ubuntu live ISO?)"
 
-grep -r -l 'autoinstall' "$work/tree/isolinux" "$work/tree/boot/grub" >/dev/null 2>&1 \
-    || die "patch produced no 'autoinstall' entries; aborting"
+[[ "$BOOT_FILES" -gt 0 ]] \
+    || die "no Ubuntu casper boot entries found to patch"
 
-# --- rebuild ---------------------------------------------------------------------------------
+# Update existing checksum records for the replaced configuration
+# files. Other records and their formatting are left unchanged.
+if [[ -f "$mnt/md5sum.txt" ]]; then
+    manifest="$work/changes/md5sum.txt"
+    cp -- "$mnt/md5sum.txt" "$manifest"
 
-LABEL="$(blkid -o value -s LABEL "$ISO" 2>/dev/null)"
-[[ -n "$LABEL" ]] || LABEL="Ubuntu-Server"
+    for rel in "${PATCHED_PATHS[@]}"; do
+        hash="$(md5sum -- "$work/changes/$rel")"
+        hash="${hash%% *}"
 
-# El Torito boot args: BIOS branch always; EFI branch only if the EFI
-# boot image exists on this ISO (it does on 20.04+ live-server).
-EFI_ARGS=""
-if [[ -f "$work/tree/boot/grub/efi.img" ]]; then
-    EFI_ARGS="-eltorito-alt-boot -e boot/grub/efi.img -no-emul-boot"
+        awk -v path="$rel" -v hash="$hash" '
+            {
+                name = $2
+                sub(/^\*/, "", name)
+                sub(/^\.\//, "", name)
+
+                if (name == path) {
+                    print hash "  " $2
+                } else {
+                    print $0
+                }
+            }
+        ' "$manifest" > "$manifest.new"
+
+        mv -- "$manifest.new" "$manifest"
+    done
+
+    MAP_ARGS+=(-map "$manifest" /md5sum.txt)
+    say "updated existing boot-file records in md5sum.txt"
 fi
 
-say "rebuilding the ISO (label: $LABEL)"
-mkdir -p "$(dirname "$OUT")"
-if command -v xorriso >/dev/null 2>&1; then
-    xorriso -as mkisofs -quiet -r -J -joliet-long \
-        -V "$LABEL" \
-        -b isolinux/isolinux.bin -c isolinux/boot.cat \
-        -no-emul-boot -boot-load-size 4 -boot-info-table \
-        $EFI_ARGS \
-        -o "$OUT" "$work/tree"
-elif command -v genisoimage >/dev/null 2>&1; then
-    genisoimage -quiet -r -J -joliet-long \
-        -V "$LABEL" \
-        -b isolinux/isolinux.bin -c isolinux/boot.cat \
-        -no-emul-boot -boot-load-size 4 -boot-info-table \
-        $EFI_ARGS \
-        -o "$OUT" "$work/tree"
-else
-    die "need xorriso or genisoimage to rebuild the ISO"
+umount "$mnt" || die "cannot unmount source ISO: $mnt"
+mounted=no
+
+# Build alongside the destination so the final rename is on the
+# same filesystem. A failed rebuild never replaces the existing ISO.
+stage="$(mktemp -d "$OUT_DIR/.iso-patch.XXXXXX")"
+NEW_ISO="$stage/remastered.iso"
+
+say "rebuilding the ISO with its original boot equipment"
+
+if ! xorriso \
+    -indev "$ISO" \
+    -outdev "$NEW_ISO" \
+    -abort_on FAILURE \
+    -return_with SORRY 32 \
+    -overwrite on \
+    "${MAP_ARGS[@]}" \
+    -boot_image any replay \
+    -commit \
+    -end \
+    >&2; then
+    die "xorriso failed; destination ISO was not replaced"
 fi
+
+[[ -s "$NEW_ISO" ]] \
+    || die "xorriso did not produce a non-empty ISO"
+
+mv -f -- "$NEW_ISO" "$OUT" \
+    || die "cannot publish remastered ISO: $OUT"
 
 say "remastered ISO ready: $OUT"
-echo "OK: $OUT"
-
+printf 'OK: %s\n' "$OUT"
