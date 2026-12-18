@@ -1,62 +1,20 @@
 #!/usr/bin/env bash
-#
-# baggage/native/gen-networks/detect-stack.sh — network stack detector
-# of kvm-airport.
-#
-# Answers ONE question by DIRECT observation of the installer ISO
-# contents: which network stack is the installer environment built
-# around? Not "which distro is it, therefore guess" — the actual stack
-# found inside the live root filesystem (squashfs).
-#
-# Signals checked (any one is sufficient), most reliable first:
-#   1. package database of the live root:
-#        Debian family: var/lib/dpkg/status
-#             Package: netplan.io / network-manager / ifupdown
-#        RHEL family:   var/lib/rpm exists -> rpm -qa via --dbpath
-#   2. binaries (both sbin and bin are probed; the netplan binary
-#      moved from /usr/sbin to /usr/bin across releases):
-#        usr/sbin/netplan, usr/bin/netplan       -> netplan
-#        usr/lib/systemd/systemd-networkd        -> networkd
-#        usr/bin/nmcli                           -> networkmanager
-#        usr/sbin/ifup, sbin/ifup                -> ifupdown
-#   3. enabled systemd wiring (what actually starts at boot):
-#        etc/systemd/system/sockets.target.wants/systemd-networkd.socket
-#        etc/systemd/system/multi-user.target.wants/NetworkManager.service
-#   4. config artifacts: etc/netplan/ dir, etc/network/interfaces
-#
-# Precedence: netplan > networkd > networkmanager > ifupdown.
-# Netplan wins over networkd because netplan IS the config interface
-# (networkd is merely one of its renderers), and the installer applies
-# netplan configs during installation — that is the syntax to generate.
-#
-# For netplan the embedded package version is recorded too: it decides
-# the routing syntax in the generator (gateway4 before 0.103,
-# routes/default after). The version is taken from the package
-# database, not from the binary path.
-#
-# Cross-run cache: per ISO (md5 of path+size+mtime), file contains:
-#   STACK=<stack>
-#   VERSION=<netplan version; empty for other stacks>
-#
-# Live layouts supported:
-#   Ubuntu/Debian: casper/installer.squashfs, casper/filesystem.squashfs,
-#                  live/filesystem.squashfs
-#   RHEL-family:   LiveOS/squashfs.img (two-stage: LiveOS/rootfs.img
-#                  inside is mounted as well)
-#
-# Unmounting: scratch mounts in a temp dir can stay busy (a holder that
-# outlives our readers); after plain retries we fall back to a LAZY
-# umount (umount -l) — the mountpoint leaves the namespace immediately
-# and the kernel frees the resources when the last reference closes.
-# For a temp-dir mount this is safe; the WARNING line stays only as
-# diagnostics for genuinely stuck holders.
-#
-# NOTE on shell mechanics: die() inside a process substitution or a
-# $(...) capture cannot abort the MAIN script — the caller therefore
-# checks the return code in the main shell (the bug that once produced
-# an empty "OK:" line).
-#
-# stdout contract: exactly one line "OK: <stack>". Diagnostics to stderr.
+# baggage/native/gen-networks/detect-stack.sh — kvm-airport
+# Inspect ISO contents: Debian Installer netcfg or a live network stack.
+# Never guess from the distribution name or ISO filename.
+# Netplan is a configuration interface and takes precedence over its renderers.
+# Otherwise: enabled units, configuration files, installed components.
+# Conflicting candidates at the same tier are an error, not an arbitrary choice.
+# Symlinks are resolved within the inspected root, never against the host root.
+# This detects the LIVE environment, not packages selected for a future install.
+# netcfg is an installer mechanism, NOT a service of the future installed OS.
+# Confirm it in initrd; the coordinator then invokes gen-preseed.sh automatically.
+# Probe all *.squashfs / squashfs.img files, plus nested LiveOS/rootfs.img.
+# Probe initrd*/initramfs* using host lsinitramfs (no extraction or guest execution).
+# Mixed/conflicting mechanisms are rejected, never selected arbitrarily.
+# CLI and stdout remain compatible: exactly "OK: <stack>" on success.
+# Cache key remains md5(path:size:mtime), first 12 characters.
+# Cache schema: STACK, VERSION, DETECTOR_VERSION (old cache is re-detected).
 
 set -uo pipefail
 
@@ -79,7 +37,7 @@ Usage:
   -h|--help      this help
 
 stdout contract: "OK: <stack>", stack is one of:
-  netplan | networkd | networkmanager | ifupdown
+  netcfg | netplan | networkd | networkmanager | ifupdown
 EOF
     exit 0
 }
@@ -87,8 +45,7 @@ EOF
 need_arg(){ [[ $# -ge 2 ]] || die "flag $1 requires an argument (see --help)"; }
 
 # umount_detach MOUNTPOINT — plain retries first; on a persistently busy
-# mount fall back to a lazy umount (leaves the namespace immediately,
-# kernel cleanup deferred). Never fails the script.
+# mount fall back to a lazy umount. Return failure if both methods fail.
 umount_detach() {
     local m="$1" attempt
     for attempt in 1 2 3; do
@@ -100,7 +57,7 @@ umount_detach() {
         return 0
     fi
     say "WARNING: umount failed even lazily for: $m"
-    return 0
+    return 1
 }
 
 # --- mounts ---------------------------------------------------------------------------------
@@ -109,69 +66,138 @@ WORK=""
 ISO_MNT="" SQ_MNT="" ROOT_MNT="" ROOT=""
 iso_mounted="no" sq_mounted="no" root_mounted="no"
 
-# mount_all ISO
-# Mounts the ISO, finds the live squashfs, mounts it (and the nested
-# rootfs.img for RHEL-style two-stage images). Sets ROOT to the root
-# filesystem tree to inspect.
+# Only mount the ISO here: a Debian netinst need not contain SquashFS.
 mount_all() {
-    local iso="$1" candidate sq="" attempt
+    ISO_MNT="$WORK/iso"; SQ_MNT="$WORK/sq"; ROOT_MNT="$WORK/root"
+    mkdir -p "$ISO_MNT" "$SQ_MNT" "$ROOT_MNT" || die 'cannot create mount directories'
+    mount -o loop,ro,nosuid,nodev,noexec "$1" "$ISO_MNT" || die "cannot mount ISO: $1"
+    iso_mounted=yes
+}
 
-    ISO_MNT="$WORK/iso"; SQ_MNT="$WORK/sq"
-    mkdir -p "$ISO_MNT" "$SQ_MNT"
-
-    for attempt in 1 2 3; do
-        if mount -o loop,ro "$iso" "$ISO_MNT" 2>/dev/null; then iso_mounted="yes"; break; fi
-        say "iso mount attempt $attempt/3 failed for: $iso"
-        sleep 1
-    done
-    [[ "$iso_mounted" == yes ]] || die "cannot loop-mount the ISO: $iso"
-
-    for candidate in \
-        "$ISO_MNT/casper/installer.squashfs" \
-        "$ISO_MNT/casper/filesystem.squashfs" \
-        "$ISO_MNT/live/filesystem.squashfs" \
-        "$ISO_MNT/LiveOS/squashfs.img"; do
-        if [[ -f "$candidate" ]]; then sq="$candidate"; break; fi
-    done
-    [[ -n "$sq" ]] || die "no live squashfs found in: $iso (looked in casper/, live/, LiveOS/)"
-    say "squashfs: $sq"
-
-    for attempt in 1 2 3; do
-        if mount -o loop,ro "$sq" "$SQ_MNT" 2>/dev/null; then sq_mounted="yes"; break; fi
-        say "squashfs mount attempt $attempt/3 failed for: $sq"
-        sleep 1
-    done
-    [[ "$sq_mounted" == yes ]] || die "cannot loop-mount: $sq"
-
-    # RHEL-style two-stage image: squashfs.img holds LiveOS/rootfs.img
-    ROOT="$SQ_MNT"
-    if [[ -f "$SQ_MNT/LiveOS/rootfs.img" ]]; then
-        ROOT_MNT="$WORK/root"
-        mkdir -p "$ROOT_MNT"
-        for attempt in 1 2 3; do
-            if mount -o loop,ro "$SQ_MNT/LiveOS/rootfs.img" "$ROOT_MNT" 2>/dev/null; then
-                root_mounted="yes"; break
-            fi
-            say "rootfs mount attempt $attempt/3 failed"
-            sleep 1
-        done
-        [[ "$root_mounted" == yes ]] || die "cannot loop-mount the nested rootfs.img"
-        ROOT="$ROOT_MNT"
+unmount_live() {
+    if [[ "$root_mounted" == yes ]]; then
+        umount_detach "$ROOT_MNT" || return 1
+        root_mounted=no
     fi
+    if [[ "$sq_mounted" == yes ]]; then
+        umount_detach "$SQ_MNT" || return 1
+        sq_mounted=no
+    fi
+}
+
+# List only: never extract an untrusted initrd as root, run its binaries,
+# source its scripts, or follow its archive symlinks on the host.
+initrd_has_netcfg() {
+    local image="$1" listing="$WORK/initrd.list"
+    command -v lsinitramfs >/dev/null 2>&1 || {
+        say 'ERROR: install initramfs-tools-core (lsinitramfs) to inspect installer initrd'
+        return 2
+    }
+    if ! lsinitramfs "$image" > "$listing"; then
+        say "ERROR: cannot inspect initrd: $image"
+        return 2
+    fi
+    awk '
+        { p=$0; sub(/^\.\//,"",p); sub(/^\//,"",p) }
+        p ~ /^(usr\/)?(sbin|bin)\/netcfg$/ { binary=1 }
+        p ~ /^(usr\/)?lib\/debian-installer(\/|$)/ ||
+        p ~ /^var\/lib\/dpkg\/info\/netcfg[.]/ ||
+        p == "var/lib/cdebconf/templates.dat" { installer=1 }
+        END { exit !(binary && installer) }
+    ' "$listing"
+}
+
+# All recognized roots must agree. A medium containing d-i and a live
+# installer has no single answer until the boot-entry selection is known.
+inspect_iso() {
+    local image out candidate candidate_version rc
+    local chosen='' chosen_version='' failed=no
+    local -a initrds=() roots=()
+    find "$ISO_MNT" -type f         \( -iname 'initrd*' -o -iname 'initramfs*' \) -print0 > "$WORK/initrds" || return 1
+    mapfile -d '' -t initrds < "$WORK/initrds"
+    for image in "${initrds[@]}"; do
+        if initrd_has_netcfg "$image"; then
+            say "signal: Debian Installer netcfg in ${image#"$ISO_MNT/"}"
+            chosen=netcfg
+        else
+            rc=$?
+            [[ $rc -ne 2 ]] || failed=yes
+        fi
+    done
+    find "$ISO_MNT" -type f         \( -iname '*.squashfs' -o -name 'squashfs.img' \) -print0 > "$WORK/roots" || return 1
+    mapfile -d '' -t roots < "$WORK/roots"
+    for image in "${roots[@]}"; do
+        say "inspect squashfs: ${image#"$ISO_MNT/"}"
+        if ! mount -o loop,ro,nosuid,nodev,noexec "$image" "$SQ_MNT"; then
+            say "ERROR: cannot mount squashfs: $image"; failed=yes; continue
+        fi
+        sq_mounted=yes; ROOT="$SQ_MNT"
+        if [[ -f "$SQ_MNT/LiveOS/rootfs.img" ]]; then
+            if ! mount -o loop,ro,nosuid,nodev,noexec "$SQ_MNT/LiveOS/rootfs.img" "$ROOT_MNT"; then
+                say 'ERROR: cannot mount nested rootfs'; return 1
+            fi
+            root_mounted=yes; ROOT="$ROOT_MNT"
+        fi
+        if out="$(detect_stack "$ROOT")"; then
+            read -r candidate candidate_version <<< "$out"
+            if [[ -n "$chosen" && "$candidate" != "$chosen" ]]; then
+                say "ERROR: conflicting ISO mechanisms: $chosen and $candidate; boot-entry context required"
+                return 2
+            fi
+            if [[ -n "$chosen_version" && -n "$candidate_version" && "$chosen_version" != "$candidate_version" ]]; then
+                say 'ERROR: conflicting Netplan versions in ISO roots'; return 2
+            fi
+            chosen="$candidate"; chosen_version="${candidate_version:-$chosen_version}"
+        else
+            rc=$?
+            [[ $rc -ne 2 ]] || return 2
+            # A layer without network components is not itself a competing stack.
+        fi
+        unmount_live || return 1
+    done
+    [[ "$failed" == no ]] || { say 'ERROR: incomplete ISO inspection; refusing to guess'; return 1; }
+    [[ -n "$chosen" ]] || { say 'ERROR: neither d-i netcfg nor a supported live stack found'; return 1; }
+    printf '%s %s\n' "$chosen" "$chosen_version"
 }
 
 # unmount_all — reverse order: nested rootfs, squashfs, ISO.
 unmount_all() {
+    # Do not detach a parent when its child failed to detach.
     if [[ "$root_mounted" == yes ]]; then
-        umount_detach "$ROOT_MNT"
+        umount_detach "$ROOT_MNT" || return 1
+        root_mounted="no"
     fi
     if [[ "$sq_mounted" == yes ]]; then
-        umount_detach "$SQ_MNT"
+        umount_detach "$SQ_MNT" || return 1
+        sq_mounted="no"
     fi
     if [[ "$iso_mounted" == yes ]]; then
-        umount_detach "$ISO_MNT"
+        umount_detach "$ISO_MNT" || return 1
+        iso_mounted="no"
+    fi
+}
+
+CACHE_TMP=""
+cleanup() {
+    if ! unmount_all; then
+        say "WARNING: keeping working directory with attached mounts: $WORK"
+        return 1
+    fi
+    if [[ -n "$WORK" ]]; then
+        rm -rf -- "$WORK" || return 1
+        WORK=""
+    fi
+    if [[ -n "$CACHE_TMP" ]]; then
+        rm -f -- "$CACHE_TMP" || return 1
+        CACHE_TMP=""
     fi
     return 0
+}
+on_exit() {
+    local rc=$?
+    trap - EXIT
+    cleanup || { [[ $rc -ne 0 ]] || rc=1; }
+    exit "$rc"
 }
 
 # --- package database -----------------------------------------------------------------------
@@ -198,85 +224,168 @@ dpkg_present() {
 # rpm_present ROOT PACKAGE -> rc 0 if installed (needs rpm on the host)
 rpm_present() {
     local root="$1" pkg="$2"
+    [[ -d "$root/var/lib/rpm" ]] || return 1
     command -v rpm >/dev/null 2>&1 || return 1
     rpm -q --dbpath "$root/var/lib/rpm" "$pkg" >/dev/null 2>&1
 }
 
-# --- detection ------------------------------------------------------------------------------
+# --- root-relative filesystem inspection ----------------------------------------------------
 
-# detect_stack ROOT -> echoes "<stack> <version>"; version empty if N/A
-# Runs INSIDE a command substitution: never die() here — return 1 and
-# let the caller abort in the main shell.
+# Resolve every component, including /lib -> /usr/lib and absolute unit links.
+# '..' is clamped at the guest root. Broken links/loops are not evidence.
+root_path() {
+    local root="${1%/}" path="$2" part next target hops=0
+    local -a todo=() done_parts=() extra=()
+    IFS=/ read -r -a todo <<< "$path"
+    while ((${#todo[@]})); do
+        part="${todo[0]}"; todo=("${todo[@]:1}")
+        case "$part" in
+            ''|.) continue ;;
+            ..) if ((${#done_parts[@]})); then unset 'done_parts[-1]'; fi; continue ;;
+        esac
+        next="$root"
+        if ((${#done_parts[@]})); then
+            next+="/$(IFS=/; printf '%s' "${done_parts[*]}")"
+        fi
+        next+="/$part"
+        if [[ -L "$next" ]]; then
+            hops=$((hops + 1)); ((hops <= 40)) || return 1
+            target="$(readlink -- "$next")" || return 1
+            [[ "$target" != /* ]] || done_parts=()
+            IFS=/ read -r -a extra <<< "$target"
+            todo=("${extra[@]}" "${todo[@]}")
+        else
+            [[ -e "$next" ]] || return 1
+            # A non-directory cannot have remaining path components.
+            if ((${#todo[@]})) && [[ ! -d "$next" ]]; then return 1; fi
+            done_parts+=("$part")
+        fi
+    done
+    printf '%s/%s\n' "$root" "$(IFS=/; printf '%s' "${done_parts[*]}")"
+}
+root_file() {
+    local p
+    p="$(root_path "$1" "$2")" || return 1
+    [[ -f "$p" ]]
+}
+nonempty_config() {
+    local root="$1" dir="$2" pattern="$3" d f resolved
+    d="$(root_path "$root" "$dir")" || return 1
+    [[ -d "$d" ]] || return 1
+    for f in "$d"/$pattern; do
+        resolved="$(root_path "$root" "${f#"${root%/}"/}")" || continue
+        [[ -f "$resolved" && -s "$resolved" ]] && return 0
+    done
+    return 1
+}
+unit_enabled() {
+    local root="$1" unit="$2" base d link unit_path
+    # A higher-priority /etc mask also overrides vendor wants links.
+    for base in etc/systemd/system usr/lib/systemd/system lib/systemd/system; do
+        link="$root/$base/$unit"
+        if [[ -L "$link" || -e "$link" ]]; then
+            unit_path="$(root_path "$root" "$base/$unit")" || return 1
+            [[ "$unit_path" != "${root%/}/dev/null" && -f "$unit_path" ]] || return 1
+            break
+        fi
+    done
+    for base in etc/systemd/system usr/lib/systemd/system lib/systemd/system; do
+        d="$(root_path "$root" "$base")" || continue
+        for link in "$d"/*.wants/"$unit" "$d"/*.requires/"$unit"; do
+            [[ -L "$link" || -f "$link" ]] || continue
+            unit_path="$(root_path "$root" "${link#"${root%/}"/}")" || continue
+            [[ "$unit_path" != "${root%/}/dev/null" && -f "$unit_path" ]] && return 0
+        done
+    done
+    return 1
+}
+
+# Print one candidate; distinguish ambiguity (2) from no evidence (1).
+choose_candidate() {
+    local tier="$1"; shift
+    if (($# == 0)); then return 1; fi
+    if (($# > 1)); then
+        say "ambiguous network stack ($tier): $*"
+        return 2
+    fi
+    say "signal: $tier -> $1"
+    printf '%s \n' "$1"
+}
+
 detect_stack() {
-    local root="$1"
-    local stack="" version=""
-
-    # --- 1. package database (most authoritative) ---------------------------
-    if [[ -f "$root/var/lib/dpkg/status" ]]; then
-        if dpkg_present "$root" "netplan.io"; then
-            stack="netplan"
-            version="$(dpkg_version "$root" "netplan.io")"
-            say "signal: dpkg package netplan.io installed${version:+, version $version}"
-        fi
-    elif [[ -d "$root/var/lib/rpm" ]]; then
-        if rpm_present "$root" "NetworkManager"; then
-            stack="networkmanager"
-            say "signal: rpm package NetworkManager installed"
-        elif rpm_present "$root" "netplan.io" || rpm_present "$root" "netplan"; then
-            stack="netplan"
-            say "signal: rpm package netplan installed"
-        fi
+    local root="$1" version="" rc pkg
+    local -a candidates=()
+    # Netplan describes the config syntax even when networkd/NM is its renderer.
+    if dpkg_present "$root" netplan.io; then
+        version="$(dpkg_version "$root" netplan.io)"
+    fi
+    if dpkg_present "$root" netplan.io \
+        || rpm_present "$root" netplan.io || rpm_present "$root" netplan \
+        || root_file "$root" usr/sbin/netplan || root_file "$root" usr/bin/netplan \
+        || root_file "$root" sbin/netplan \
+        || nonempty_config "$root" etc/netplan '*.yaml' \
+        || nonempty_config "$root" etc/netplan '*.yml'; then
+        say "signal: netplan configuration interface${version:+, version $version}"
+        printf 'netplan %s\n' "$version"
+        return 0
     fi
 
-    # --- 2. binaries (sbin and bin both probed) -----------------------------
-    if [[ -z "$stack" ]]; then
-        if [[ -e "$root/usr/sbin/netplan" || -e "$root/usr/bin/netplan" || -e "$root/sbin/netplan" ]] \
-           || [[ -d "$root/etc/netplan" ]]; then
-            stack="netplan"
-            say "signal: netplan binary and/or /etc/netplan present"
-        fi
-    fi
-    if [[ -z "$stack" ]]; then
-        if [[ -e "$root/usr/lib/systemd/systemd-networkd" || -e "$root/lib/systemd/systemd-networkd" ]] \
-           || [[ -e "$root/etc/systemd/system/sockets.target.wants/systemd-networkd.socket" ]] \
-           || [[ -e "$root/usr/lib/systemd/sockets.target.wants/systemd-networkd.socket" ]]; then
-            stack="networkd"
-            say "signal: systemd-networkd binary and/or enabled socket"
-        fi
-    fi
-    if [[ -z "$stack" ]]; then
-        if [[ -e "$root/usr/bin/nmcli" ]] \
-           || [[ -e "$root/etc/systemd/system/multi-user.target.wants/NetworkManager.service" ]] \
-           || [[ -e "$root/usr/lib/systemd/system/multi-user.target.wants/NetworkManager.service" ]]; then
-            stack="networkmanager"
-            say "signal: NetworkManager binary and/or enabled unit"
-        fi
-    fi
-    if [[ -z "$stack" ]]; then
-        if [[ -e "$root/usr/sbin/ifup" || -e "$root/sbin/ifup" ]] \
-           || [[ -e "$root/etc/network/interfaces" ]]; then
-            stack="ifupdown"
-            say "signal: ifup binary and/or /etc/network/interfaces"
-        fi
-    fi
+    if unit_enabled "$root" systemd-networkd.service \
+        || unit_enabled "$root" systemd-networkd.socket; then candidates+=(networkd); fi
+    if unit_enabled "$root" NetworkManager.service; then candidates+=(networkmanager); fi
+    if unit_enabled "$root" networking.service; then candidates+=(ifupdown); fi
+    choose_candidate 'enabled units' "${candidates[@]}"; rc=$?
+    [[ $rc -eq 1 ]] || return "$rc"
 
-    # --- 3. config artifacts as the last resort ------------------------------
-    if [[ -z "$stack" ]]; then
-        if [[ -e "$root/etc/network/interfaces" ]]; then
-            stack="ifupdown"
-            say "signal: /etc/network/interfaces present"
-        fi
+    candidates=()
+    if nonempty_config "$root" etc/systemd/network '*.network'; then candidates+=(networkd); fi
+    if nonempty_config "$root" etc/NetworkManager/system-connections '*.nmconnection'; then
+        candidates+=(networkmanager)
     fi
+    # Ignore an interfaces file containing only comments/loopback stanzas.
+    local interfaces
+    interfaces="$(root_path "$root" etc/network/interfaces)" || interfaces=""
+    if [[ -f "$interfaces" ]] && awk '
+        $1 == "iface" && $2 != "lo" { found=1 }
+        $1 == "source" || $1 == "source-directory" { found=1 }
+        END { exit !found }
+    ' "$interfaces"; then candidates+=(ifupdown); fi
+    choose_candidate 'configuration files' "${candidates[@]}"; rc=$?
+    [[ $rc -eq 1 ]] || return "$rc"
 
-    if [[ -z "$stack" ]]; then
-        say "root inspected: $root"
-        say "checked: dpkg status, rpm db, netplan/systemd-networkd/nmcli/ifup binaries,"
-        say "         enabled systemd units, /etc/netplan, /etc/network/interfaces"
-        return 1
+    candidates=()
+    if root_file "$root" usr/lib/systemd/systemd-networkd \
+        || root_file "$root" lib/systemd/systemd-networkd \
+        || dpkg_present "$root" systemd-networkd || rpm_present "$root" systemd-networkd; then
+        candidates+=(networkd)
     fi
+    if root_file "$root" usr/bin/nmcli || root_file "$root" usr/sbin/NetworkManager \
+        || dpkg_present "$root" network-manager || rpm_present "$root" NetworkManager; then
+        candidates+=(networkmanager)
+    fi
+    if root_file "$root" usr/sbin/ifup || root_file "$root" sbin/ifup \
+        || dpkg_present "$root" ifupdown || dpkg_present "$root" ifupdown2 \
+        || rpm_present "$root" ifupdown; then candidates+=(ifupdown); fi
+    choose_candidate 'installed components (fallback)' "${candidates[@]}"; rc=$?
+    if [[ $rc -eq 1 ]]; then say "no supported network stack evidence in: $root"; fi
+    return "$rc"
+}
 
-    echo "$stack $version"
-    return 0
+valid_stack() {
+    case "$1" in netcfg|netplan|networkd|networkmanager|ifupdown) return 0 ;; *) return 1 ;; esac
+}
+valid_version() {
+    [[ -z "$2" ]] && return 0
+    [[ "$1" == netplan && "$2" =~ ^[0-9][A-Za-z0-9.+:~_-]*$ ]]
+}
+load_cache() {
+    local -a lines=()
+    mapfile -t lines < "$1" || return 1
+    [[ ${#lines[@]} -eq 3 ]] || return 1
+    [[ "${lines[0]}" == STACK=* && "${lines[1]}" == VERSION=* \
+        && "${lines[2]}" == DETECTOR_VERSION=3 ]] || return 1
+    stack="${lines[0]#STACK=}"; version="${lines[1]#VERSION=}"
+    valid_stack "$stack" && valid_version "$stack" "$version"
 }
 
 # --- CLI ------------------------------------------------------------------------------------
@@ -303,35 +412,40 @@ key="$(stat -c '%n:%s:%Y' "$ISO" 2>/dev/null | md5sum | cut -c1-12)" \
 mkdir -p "$CACHE_DIR" || die "cannot create the cache dir: $CACHE_DIR"
 cache_file="$CACHE_DIR/$key.stack"
 
-# cache hit: reuse while the source ISO has not changed
-if [[ -s "$cache_file" && "$FORCE" != "yes" ]]; then
-    stack="$(sed -n 's/^STACK=//p' "$cache_file")"
-    version="$(sed -n 's/^VERSION=//p' "$cache_file")"
-    if [[ -n "$stack" ]]; then
+# Old cache entries must not preserve the old detector's precedence decisions.
+if [[ -s "$cache_file" && "$FORCE" != yes ]]; then
+    if load_cache "$cache_file"; then
         say "stack (cached): $stack${version:+, netplan $version}"
         echo "OK: $stack"
         exit 0
     fi
-    say "cache file unreadable, re-detecting"
+    say "cache invalid or from an older detector, re-detecting"
 fi
 
-WORK="$(mktemp -d)"
-trap 'unmount_all; rm -rf "$WORK"' EXIT
-
+WORK="$(mktemp -d)" || die "cannot create working directory"
+umask 077
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 mount_all "$ISO"
 
-# capture in the MAIN shell; die() inside $(...) cannot abort us
-if ! out="$(detect_stack "$ROOT")"; then
-    echo "$out" >&2
-    die "no network stack recognized in the live root filesystem (no netplan, networkd, NetworkManager or ifupdown artifacts)"
+# Mount flags must remain in the main shell so EXIT can clean every mount.
+# Command substitution would lose sq_mounted/root_mounted on errors.
+if inspect_iso > "$WORK/result"; then
+    read -r stack version < "$WORK/result"
+else
+    die 'network mechanism detection failed; see diagnostics above'
 fi
-read -r stack version <<< "$out"
+valid_stack "$stack" && valid_version "$stack" "$version" \
+    || die "invalid detector result"
 
-unmount_all
-
-tmp="$cache_file.$$"
-printf 'STACK=%s\nVERSION=%s\n' "$stack" "$version" > "$tmp" && mv "$tmp" "$cache_file"
-
+# No successful output or cache publication while mounts remain attached.
+cleanup || die "cleanup failed; working directory preserved if mounts remain"
+CACHE_TMP="$(mktemp "$CACHE_DIR/.${key}.stack.XXXXXX")" || die "cannot create cache temporary file"
+printf 'STACK=%s\nVERSION=%s\nDETECTOR_VERSION=3\n' "$stack" "$version" > "$CACHE_TMP" \
+    || die "cannot write cache: $CACHE_TMP"
+mv -f -- "$CACHE_TMP" "$cache_file" || die "cannot publish cache: $cache_file"
+CACHE_TMP=""
 say "stack: $stack${version:+, netplan $version}"
 echo "OK: $stack"
-

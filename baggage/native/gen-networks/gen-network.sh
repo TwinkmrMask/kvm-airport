@@ -1,228 +1,218 @@
 #!/usr/bin/env bash
-#
-# baggage/native/gen-networks/gen-network.sh — universal network
-# generator of kvm-airport.
-#
-# Detects the network stack of the installer ISO (via detect-stack.sh,
-# living in the same directory) and renders a COMPLETE cloud-init
-# 'network-config' file for THAT stack. The output is always self-
-# contained — never a fragment to embed into user-data.
-#
-#   netplan        -> version: 2 YAML; routing syntax forked by the
-#                     netplan version recorded by the detector:
-#                     < 0.103  -> gateway4: <gw>
-#                     >= 0.103 -> routes: [{to: default, via: <gw>}]
-#   networkd       -> version: 2 YAML (cloud-init renders .network units)
-#   networkmanager -> version: 2 YAML (cloud-init renders NM keyfiles)
-#   ifupdown       -> eni format (cloud-init eni renderer); requires -I
-#                     (eni has no match/set-name, the interface name
-#                     must be explicit)
-#
-# Output location: the rendered file is a DERIVED artifact, never a
-# project source. Without -o it lands in a fresh mktemp -d directory
-# — the consumer (answer.sh assembling the cidata) picks it up from
-# the OK: line and moves it into the seed; the temp dir is disposable.
-# Pass -o explicitly only for hands-on experiments.
-#
-# The detection result is cached per ISO by detect-stack.sh; -f forces
-# re-detection and passes through to it (ONLY when set — never pass a
-# bare "no" down as an argument).
-#
-# NOTE on shell mechanics: die() inside a $(...) capture cannot abort
-# the MAIN script — the capture result is checked via the return code
-# in the main shell.
-#
-# stdout contract: exactly one line "OK: <path-to-network-config>".
-# Diagnostics go to stderr.
-#
-# Usage:
-#   sudo gen-network.sh -s ISO -i IP/PREFIX -g GW \
-#       [-I IFACE] [-d DNS] [-o OUTFILE] [-f]
+# kvm-airport: network coordinator and shared generator functions.
+# When sourced, defines functions only; does not parse arguments or run detection.
+# Requires Bash 4+, GNU coreutils. IPv4 only.
 
-set -uo pipefail
-
-die(){ echo "ERROR: $*" >&2; exit 1; }
-say(){ echo "$*" >&2; }
-
-CACHE_DIR="${KVM_AIRPORT_CACHE:-/var/cache/kvm-airport}"
-DETECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/detect-stack.sh"
-
-usage(){
-    cat <<EOF
-gen-network.sh — render a cloud-init network-config for the detected stack
-
-Usage:
-  sudo gen-network.sh -s INSTALLER.iso -i IP/PREFIX -g GW \\
-      [-I IFACE] [-d DNS] [-o OUTFILE] [-f]
-
-  -s PATH    installer ISO (never modified); used only for stack and
-             netplan version detection
-  -i IP/PREFIX  static address, e.g. 192.168.122.10/24
-  -g GW      gateway (also the default DNS if -d is not given)
-  -I IFACE   interface name; netplan/networkd/NM: default match "en*";
-             ifupdown: REQUIRED (eni has no matching)
-  -d DNS     comma-separated DNS servers (default: the gateway)
-  -o PATH    output file; DEFAULT: a fresh temp dir (the file is a
-             derived artifact — the seed assembler consumes it from
-             the OK: line; give -o only for manual experiments)
-  -f         force stack re-detection (passed to detect-stack.sh)
-  -h|--help  this help
-
-stdout contract: "OK: <path>"
-EOF
-    exit 0
+net_die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+net_warn() { printf 'WARNING: %s\n' "$*" >&2; }
+net_arg() { [[ $# -ge 2 && -n "$2" ]] || net_die "missing argument for $1"; }
+net_ipv4() {
+    local a b c d oct
+    [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS=. read -r a b c d <<< "$1"
+    for oct in "$a" "$b" "$c" "$d"; do (( 10#$oct <= 255 )) || return 1; done
+    printf '%d.%d.%d.%d' "$((10#$a))" "$((10#$b))" "$((10#$c))" "$((10#$d))"
 }
-
-need_arg(){ [[ $# -ge 2 ]] || die "flag $1 requires an argument (see --help)"; }
-
-# route_style_for VERSION -> "routes" or "gateway4"
-# netplan 0.103 (2021-01) deprecated gateway4 in favor of routes.
-route_style_for() {
-    if printf '%s\n' "0.103" "$1" | sort -V | head -1 | grep -q '^0\.103$'; then
-        echo "routes"
+net_mask() {
+    local v=0
+    (( PREFIX == 0 )) || v=$(( (0xffffffff << (32-PREFIX)) & 0xffffffff ))
+    printf '%d.%d.%d.%d' "$(((v>>24)&255))" "$(((v>>16)&255))" "$(((v>>8)&255))" "$((v&255))"
+}
+net_parse() {
+    ISO='' ADDRESS='' GATEWAY='' DNS='' IFACE='' OUT=''
+    FORMAT=auto DHCP=no FORCE=no VERSION='' RENDERER='' STANDALONE=no
+    while (( $# )); do
+        case "$1" in
+            -s) net_arg "$@"; ISO="$2"; shift 2 ;;
+            -i) net_arg "$@"; ADDRESS="$2"; shift 2 ;;
+            -g) net_arg "$@"; GATEWAY="$2"; shift 2 ;;
+            -d) net_arg "$@"; DNS="$2"; shift 2 ;;
+            -I) net_arg "$@"; IFACE="$2"; shift 2 ;;
+            -o) net_arg "$@"; OUT="$2"; shift 2 ;;
+            --format) net_arg "$@"; FORMAT="$2"; shift 2 ;;
+            --netplan-version) net_arg "$@"; VERSION="$2"; shift 2 ;;
+            --renderer) net_arg "$@"; RENDERER="$2"; shift 2 ;;
+            --standalone) STANDALONE=yes; shift ;;
+            --dhcp) DHCP=yes; shift ;;
+            -f) FORCE=yes; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) net_die "unknown argument: $1" ;;
+        esac
+    done
+}
+net_validate() {
+    local raw_ip raw_prefix entry normalized
+    local -a raw_dns
+    if [[ -n "$IFACE" ]]; then
+        [[ "$IFACE" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$ && "$IFACE" != lo && "$IFACE" != auto ]] \
+            || net_die 'invalid interface name; omit -I for automatic selection'
+    fi
+    DNS_LIST=()
+    if [[ "$DHCP" == yes ]]; then
+        [[ -z "$ADDRESS$GATEWAY$DNS" ]] || net_die '--dhcp conflicts with -i, -g and -d'
     else
-        echo "gateway4"
+        [[ -n "$ADDRESS" && -n "$GATEWAY" ]] || net_die 'static mode requires -i IP/PREFIX and -g GW'
+        [[ "$ADDRESS" =~ ^([^/]+)/([0-9]{1,2})$ ]] || net_die 'expected IPv4/PREFIX'
+        raw_ip="${BASH_REMATCH[1]}"; raw_prefix="${BASH_REMATCH[2]}"
+        IP="$(net_ipv4 "$raw_ip")" || net_die 'invalid IPv4 address'
+        PREFIX=$((10#$raw_prefix))
+        (( PREFIX <= 32 )) || net_die 'prefix must be 0..32'
+        ADDRESS="$IP/$PREFIX"
+        GATEWAY="$(net_ipv4 "$GATEWAY")" || net_die 'invalid IPv4 gateway'
+        DNS="${DNS:-$GATEWAY}"
+        [[ "$DNS" != ,* && "$DNS" != *, && "$DNS" != *,,* ]] || net_die 'empty DNS entry'
+        IFS=, read -r -a raw_dns <<< "$DNS"
+        for entry in "${raw_dns[@]}"; do
+            # Trim outer whitespace; never silently join digits separated by spaces.
+            entry="${entry#"${entry%%[![:space:]]*}"}"
+            entry="${entry%"${entry##*[![:space:]]}"}"
+            normalized="$(net_ipv4 "$entry")" || net_die "invalid IPv4 DNS: $entry"
+            DNS_LIST+=( "$normalized" )
+        done
+        DNS="$(IFS=,; printf '%s' "${DNS_LIST[*]}")"
     fi
 }
-
-# prefix_to_mask P -> "255.255.x.x" for the eni renderer
-prefix_to_mask() {
-    local p="$1" v
-    if (( p < 0 || p > 32 )); then return 1; fi
-    if (( p == 0 )); then v=0; else v=$(( (0xFFFFFFFF << (32 - p)) & 0xFFFFFFFF )); fi
-    printf '%d.%d.%d.%d\n' $(( (v>>24)&255 )) $(( (v>>16)&255 )) $(( (v>>8)&255 )) $(( v&255 ))
-}
-
-# render_v2 OUT KEY IFACE IP GW DNS STYLE
-# IFACE: exact name or empty (match all en*). KEY: ethernets key name.
-# STYLE: "gateway4" | "routes".
-render_v2() {
-    local out="$1" key="$2" iface="$3" ip="$4" gw="$5" dns="$6" style="$7"
-    {
-        echo "version: 2"
-        echo "ethernets:"
-        echo "  $key:"
-        echo "    match:"
-        if [[ -n "$iface" ]]; then
-            echo "      name: \"$iface\""
-            echo "    set-name: $iface"
-        else
-            echo "      name: \"en*\""
-        fi
-        echo "    addresses: [$ip]"
-        if [[ "$style" == "gateway4" ]]; then
-            echo "    gateway4: $gw"
-        else
-            echo "    routes:"
-            echo "      - to: default"
-            echo "        via: $gw"
-        fi
-        echo "    nameservers:"
-        echo "      addresses: [$dns]"
-    } > "$out"
-}
-
-# render_eni OUT IFACE IP GW DNS
-render_eni() {
-    local out="$1" iface="$2" ip="$3" gw="$4" dns="$5"
-    local prefix mask
-    prefix="${ip##*/}"
-    [[ "$prefix" =~ ^[0-9]+$ ]] || die "cannot parse the prefix from: $ip"
-    mask="$(prefix_to_mask "$prefix")" || die "bad prefix: /$prefix"
-    {
-        echo "auto $iface"
-        echo "iface $iface inet static"
-        echo "    address ${ip%%/*}"
-        echo "    netmask $mask"
-        echo "    gateway $gw"
-        echo "    dns-nameservers $dns"
-    } > "$out"
-}
-
-# --- CLI ------------------------------------------------------------------------------------
-
-ISO="" ADDRESS="" GATEWAY="" IFACE="" DNS="" OUT="" FORCE="no"
-
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        -s) need_arg "$@"; ISO="$2"; shift 2 ;;
-        -i) need_arg "$@"; ADDRESS="$2"; shift 2 ;;
-        -g) need_arg "$@"; GATEWAY="$2"; shift 2 ;;
-        -I) need_arg "$@"; IFACE="$2"; shift 2 ;;
-        -d) need_arg "$@"; DNS="$2"; shift 2 ;;
-        -o) need_arg "$@"; OUT="$2"; shift 2 ;;
-        -f) FORCE="yes"; shift ;;
-        -h|--help) usage ;;
-        *) die "unknown argument: $1 (see --help)" ;;
-    esac
-done
-
-[[ -n "$ISO" ]] || die "-s INSTALLER.iso is required"
-[[ -f "$ISO" ]] || die "installer ISO not found: $ISO"
-[[ -n "$ADDRESS" ]] || die "-i IP/PREFIX is required"
-[[ -n "$GATEWAY" ]] || die "-g GW is required"
-[[ "$ADDRESS" == */* ]] || die "-i must be IP/PREFIX, e.g. 192.168.122.10/24"
-[[ -n "$DNS" ]] || DNS="$GATEWAY"
-[[ $EUID -eq 0 ]] || die "detection uses loop mounts; run as root or with sudo"
-
-# --- derived artifact, not a project source: default is a temp dir -----------
-if [[ -z "$OUT" ]]; then
-    out_dir="$(mktemp -d)" || die "cannot create a temp dir for the output"
-    OUT="$out_dir/network-config"
-else
-    mkdir -p "$(dirname "$OUT")" || die "cannot create the output dir: $(dirname "$OUT")"
-fi
-
-# --- detect the stack --------------------------------------------------------
-
-[[ -x "$DETECT" ]] || die "missing sibling detector: $DETECT"
-
-# build the detector argv explicitly: -f goes down ONLY when forced
-DETECT_ARGS=( -s "$ISO" -c "$CACHE_DIR" )
-if [[ "$FORCE" == "yes" ]]; then DETECT_ARGS+=( -f ); fi
-
-out="$("$DETECT" "${DETECT_ARGS[@]}")" \
-    || { echo "$out" >&2; die "stack detection failed"; }
-if [[ "$out" != OK:* ]]; then
-    echo "$out" >&2
-    die "detect-stack.sh did not honor the OK: contract"
-fi
-stack="${out#OK: }"
-say "detected network stack: $stack"
-
-# netplan version comes from the detector's cache (same key derivation)
-version=""
-if [[ "$stack" == "netplan" ]]; then
-    key="$(stat -c '%n:%s:%Y' "$ISO" 2>/dev/null | md5sum | cut -c1-12)" \
-        || die "cannot stat the ISO: $ISO"
-    version="$(sed -n 's/^VERSION=//p' "$CACHE_DIR/$key.stack" 2>/dev/null)"
-    if [[ -z "$version" ]]; then
-        die "netplan stack detected, but the version is not in the cache; run with -f"
+net_check_output() {
+    [[ -z "$ISO" || -f "$ISO" ]] || net_die "ISO not found: $ISO"
+    [[ "$OUT" != *$'\n'* && "$OUT" != *$'\r'* ]] || net_die 'newline in output path'
+    if [[ -n "$OUT" ]]; then
+        [[ ! -L "$OUT" && ! -d "$OUT" ]] || net_die 'output cannot be a symlink or directory'
+        [[ -z "$ISO" || ! "$OUT" -ef "$ISO" ]] || net_die 'output is the source ISO'
     fi
+}
+net_cleanup() {
+    [[ -z "${STAGING:-}" ]] || rm -f -- "$STAGING"
+    if [[ -n "${OWNED_DIR:-}" && ! -f "$OUT" ]]; then rmdir -- "$OWNED_DIR" 2>/dev/null || :; fi
+    return 0
+}
+net_publish() {
+    # The caller defines generate(). No file is published on generation failure.
+    net_check_output
+    OWNED_DIR='' STAGING=''
+    trap net_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [[ -z "$OUT" ]]; then
+        OWNED_DIR="$(mktemp -d)" || net_die 'cannot create private output directory'
+        OUT="$OWNED_DIR/network-config"
+    else
+        mkdir -p -- "$(dirname -- "$OUT")" || net_die 'cannot create output directory'
+    fi
+    OUT="$(cd -- "$(dirname -- "$OUT")" && pwd -P)/$(basename -- "$OUT")"
+    STAGING="$(mktemp "$(dirname -- "$OUT")/.network-config.XXXXXX")" || net_die 'cannot create staging file'
+    generate > "$STAGING" || net_die 'generation failed'
+    [[ -s "$STAGING" ]] || net_die 'generator produced an empty file'
+    chmod 600 -- "$STAGING"
+    mv -fT -- "$STAGING" "$OUT" || net_die 'cannot publish output'
+    STAGING=''
+    printf 'OK: %s\n' "$OUT"
+}
+net_leaf_check() {
+    [[ -z "$ISO" && "$FORCE" == no && "$FORMAT" == auto ]] \
+        || net_die 'use gen-network.sh for -s, -f or --format'
+}
+net_main() {
+    set -euo pipefail
+    umask 077
+    usage() {
+        cat <<'HELP'
+Usage:
+  gen-network.sh -s ISO -i IPv4/PREFIX -g GW [-d DNS,...] [-I IFACE] [-o FILE] [-f]
+  gen-network.sh --format preseed --dhcp [-I IFACE] [-o FILE]
+  gen-network.sh --format preseed -i IPv4/PREFIX -g GW [-d DNS,...] [-I IFACE] [-o FILE]
+  gen-network.sh --format netplan --dhcp [--standalone] [-o FILE]
+
+Default --format auto: inspect -s ISO and dispatch to the matching generator.
+Debian Installer netcfg -> gen-preseed.sh, automatically; no --format needed.
+--format cloud-init remains an alias for auto for existing callers.
+--format preseed: Debian Installer netcfg fragment, no detector or root needed.
+--format netplan: explicit YAML v2 generation, no detector or ISO required.
+Static mode: -i and -g required. DNS defaults to gateway. IPv4 only.
+--dhcp conflicts with -i, -g and -d. -I is an exact interface name.
+--netplan-version VERSION: routing syntax override (otherwise detected/cache).
+--renderer networkd|NetworkManager: optional YAML renderer, never preseed/ENI.
+--standalone: wrap YAML in network: for /etc/netplan/*.yaml; default is
+cloud-init network-config with version: 2 at the document root.
+-f: force detector refresh. Cache: KVM_AIRPORT_CACHE or /var/cache/kvm-airport.
+Default output: private temporary directory/network-config. stdout: OK: PATH.
+Preseed must be loaded before netcfg; a cidata disk alone does not deliver it.
+HELP
+    }
+    net_parse "$@"
+    case "$FORMAT" in auto|cloud-init|preseed|netplan) ;; *) net_die "unsupported format: $FORMAT" ;; esac
+    net_validate
+    net_check_output
+    local here detector result stack=netplan key detected_version
+    local -a args child
+    here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    if [[ "$FORMAT" == auto || "$FORMAT" == cloud-init ]]; then
+        [[ -n "$ISO" ]] || net_die '-s ISO is required for detection'
+        detector="$here/detect-stack.sh"
+        [[ -r "$detector" ]] || net_die "missing sibling: $detector"
+        local cache="${KVM_AIRPORT_CACHE:-/var/cache/kvm-airport}"
+        args=( -s "$ISO" -c "$cache" )
+        [[ "$FORCE" != yes ]] || args+=( -f )
+        result="$(bash "$detector" "${args[@]}")" || net_die 'network stack detection failed'
+        case "$result" in
+            'OK: netcfg') stack=netcfg ;;
+            'OK: netplan') stack=netplan ;;
+            'OK: networkd') stack=networkd ;;
+            'OK: networkmanager') stack=networkmanager ;;
+            'OK: ifupdown') stack=ifupdown ;;
+            *) net_die "invalid detector response: $result" ;;
+        esac
+        if [[ "$stack" == netplan && -z "$VERSION" ]]; then
+            key="$(stat -c '%n:%s:%Y' -- "$ISO" | md5sum | cut -c1-12)"
+            if [[ -r "$cache/$key.stack" ]]; then
+                detected_version="$(sed -n 's/^VERSION=//p' "$cache/$key.stack")"
+                VERSION="$detected_version"
+            fi
+        fi
+    elif [[ "$FORCE" == yes ]]; then
+        net_die '-f is only valid with automatic ISO detection'
+    fi
+    if [[ "$FORMAT" == preseed || "$stack" == netcfg || "$stack" == ifupdown ]]; then
+        [[ -z "$VERSION$RENDERER" && "$STANDALONE" == no ]] \
+            || net_die 'Netplan options cannot be used with netcfg/preseed or ifupdown'
+    fi
+    if [[ "$FORMAT" == preseed || "$stack" == netcfg ]]; then
+        child=( bash "$here/gen-preseed.sh" )
+    elif [[ "$stack" == ifupdown ]]; then
+        # Compatibility branch. Native ENI is not Netplan or preseed.
+        [[ -n "$IFACE" ]] || net_die 'ifupdown requires -I IFACE'
+        generate() {
+            printf 'auto lo\niface lo inet loopback\n\nauto %s\n' "$IFACE"
+            if [[ "$DHCP" == yes ]]; then
+                printf 'iface %s inet dhcp\n' "$IFACE"
+            else
+                printf 'iface %s inet static\n    address %s\n' "$IFACE" "$IP"
+                printf '    netmask %s\n    gateway %s\n' "$(net_mask)" "$GATEWAY"
+                printf '    dns-nameservers %s\n' "${DNS_LIST[*]}"
+            fi
+        }
+        net_publish
+        return
+    else
+        # Legacy networkd/NetworkManager branches still emit cloud-init YAML v2,
+        # NOT native .network files or NetworkManager keyfiles.
+        if [[ "$stack" != netplan ]]; then
+            [[ "$STANDALONE" == no ]] || net_die '--standalone requires a Netplan target'
+            [[ -z "$VERSION" ]] || net_die '--netplan-version requires a Netplan target'
+            net_warn "legacy $stack route emits cloud-init YAML v2, not a native service configuration"
+            VERSION=1.0
+        fi
+        child=( bash "$here/gen-netplan.sh" )
+        [[ -z "$VERSION" ]] || child+=( --netplan-version "$VERSION" )
+        [[ -z "$RENDERER" ]] || child+=( --renderer "$RENDERER" )
+        [[ "$STANDALONE" != yes ]] || child+=( --standalone )
+    fi
+    [[ -r "${child[1]}" ]] || net_die "missing sibling: ${child[1]}"
+    if [[ "$DHCP" == yes ]]; then child+=( --dhcp ); else child+=( -i "$ADDRESS" -g "$GATEWAY" -d "$DNS" ); fi
+    [[ -z "$IFACE" ]] || child+=( -I "$IFACE" )
+    [[ -z "$OUT" ]] || child+=( -o "$OUT" )
+    "${child[@]}"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    net_main "$@"
 fi
-
-# --- render ------------------------------------------------------------------
-
-case "$stack" in
-    netplan)
-        style="$(route_style_for "$version")"
-        render_v2 "$OUT" "${IFACE:-any-iface}" "$IFACE" "$ADDRESS" "$GATEWAY" "$DNS" "$style"
-        say "rendered: netplan backend, version $version, route style $style"
-        ;;
-    networkd|networkmanager)
-        render_v2 "$OUT" "${IFACE:-any-iface}" "$IFACE" "$ADDRESS" "$GATEWAY" "$DNS" "routes"
-        say "rendered: $stack backend (cloud-init version-2 config)"
-        ;;
-    ifupdown)
-        [[ -n "$IFACE" ]] || die "the ifupdown backend has no matching; pass -I IFACE explicitly"
-        render_eni "$OUT" "$IFACE" "$ADDRESS" "$GATEWAY" "$DNS"
-        say "rendered: ifupdown backend (eni format), interface $IFACE"
-        ;;
-    *)
-        die "unknown stack from the detector: $stack"
-        ;;
-esac
-
-say "network-config ready: $OUT"
-echo "OK: $OUT"
-
