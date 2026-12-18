@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# baggage/native/iso-patch.sh — boot-line patcher of kvm-airport.
+# baggage/native/maintenance.sh — boot-line patcher of kvm-airport.
 #
 # Adds the standalone "autoinstall" kernel parameter to Ubuntu live
 # installer entries in:
@@ -33,10 +33,10 @@ say() {
 
 usage() {
     cat <<'EOF'
-iso-patch.sh — add "autoinstall" to Ubuntu installer boot entries
+maintenance.sh — add "autoinstall" to Ubuntu installer boot entries
 
 Usage:
-  sudo iso-patch.sh -i SOURCE.iso -o REMASTERED.iso [-f]
+  sudo maintenance.sh -i SOURCE.iso -o REMASTERED.iso [-f]
 
   -i PATH    source Ubuntu live-server ISO; never modified
   -o PATH    remastered ISO to produce

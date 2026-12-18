@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
-# gen-answers/gen-ubuntu-answer.sh — Ubuntu (subiquity) user-data
+# answers/gen-autoinstall.sh — Ubuntu (subiquity) user-data
 # generator of kvm-airport.
 #
 # Contract (called by answer.sh):
-#   gen-ubuntu-answer.sh -n NAME -H HASH [-w NETCFG_PATH] -o OUT
+#   gen-autoinstall.sh -n NAME -H HASH [-w NETCFG_PATH] -o OUT
 #     -n NAME          VM/hostname
 #     -H HASH          SHA-512 crypt hash ($6$...), ready to embed
 #     -w NETCFG_PATH   path of the network-config file shipped in the
@@ -18,16 +18,17 @@
 # printf-only rendering: the SHA-512 hash contains '$' and must never
 # pass through an expanding heredoc.
 
-set -uo pipefail
+set -euo pipefail
+umask 077
 
 die(){ echo "ERROR: $*" >&2; exit 1; }
 
 usage(){
     cat <<EOF
-gen-ubuntu-answer.sh — Ubuntu (subiquity) user-data generator
+gen-autoinstall.sh — Ubuntu (subiquity) user-data generator
 
 Usage:
-  gen-ubuntu-answer.sh -n NAME -H HASH [-w NETCFG_PATH] -o OUT
+  gen-autoinstall.sh -n NAME -H HASH [-w NETCFG_PATH] -o OUT
 EOF
     exit 0
 }
@@ -60,6 +61,7 @@ mkdir -p "$(dirname "$OUT")" || die "cannot create the output dir: $(dirname "$O
     printf '#cloud-config\n'
     printf 'autoinstall:\n'
     printf '  version: 1\n'
+    printf '  shutdown: poweroff\n'
     printf '  locale: en_US.UTF-8\n'
     printf '  keyboard:\n'
     printf '    layout: us\n'
@@ -72,7 +74,7 @@ mkdir -p "$(dirname "$OUT")" || die "cannot create the output dir: $(dirname "$O
     printf '    allow-pw: true\n'
     if [[ -n "$NETCFG" ]]; then
         printf '  # network: shipped as the separate cidata file "network-config"\n'
-        printf '  # (rendered by gen-networks for the ISO-detected stack)\n'
+        printf '  # (rendered by network for the ISO-detected stack)\n'
     fi
     printf '  storage:\n'
     printf '    layout:\n'
@@ -83,4 +85,3 @@ mkdir -p "$(dirname "$OUT")" || die "cannot create the output dir: $(dirname "$O
     printf '  late-commands:\n'
     printf '    - curtin in-target --target=/target -- true\n'
 } > "$OUT"
-
