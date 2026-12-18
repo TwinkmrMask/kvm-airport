@@ -7,7 +7,7 @@
 #
 # Design notes:
 #   - vm.sh knows nothing about OS families. It accepts any installer ISO
-#     and any seed ISO; family knowledge lives in answer.sh / gen-answers/.
+#     and either a seed ISO or an injected file plus relative kernel/initrd paths.
 #   - Success contract (auto mode): the answer file ends the installation
 #     with a poweroff, so "shut off" in virsh means "installation finished".
 #     After that the CD-ROMs are detached and the system boots from disk.
@@ -23,6 +23,7 @@ MODE=""
 NAME=""
 ISO=""
 SEED=""
+INJECT="" KERNEL="" INITRD="" EXTRA=""
 VCPUS=2
 MEMORY=2048
 DISK_SIZE=20
@@ -45,13 +46,13 @@ cat <<EOF
 $SCRIPT_NAME $VERSION - kvm-airport runway
 
 Usage:
-  sudo $SCRIPT_NAME --auto        -n NAME -s INSTALLER.iso -e SEED.iso [options]
+  sudo $SCRIPT_NAME --auto        -n NAME -s INSTALLER.iso (-e SEED.iso | --initrd-inject FILE --kernel PATH --initrd PATH [--extra-args ARGS]) [options]
   sudo $SCRIPT_NAME --manual      -n NAME -s INSTALLER.iso [options]
   sudo $SCRIPT_NAME detach-cdroms -n NAME
 
 Modes:
   --auto            Unattended installation: attach the installer ISO and the
-                    seed ISO, wait for the installer to power off (the success
+                    answer (seed ISO or initrd injection), wait for the installer to power off (the success
                     contract), detach the CD-ROMs and boot the installed
                     system from disk.
   --manual          Interactive installation: attach the installer ISO only
@@ -63,7 +64,7 @@ Modes:
 Options:
   -n NAME           libvirt domain name (required)
   -s PATH           installer ISO (required)
-  -e PATH           seed ISO (required in --auto mode)
+  -e PATH           seed ISO (alternative to --initrd-inject)
   --vcpus N         number of vCPUs (default: $VCPUS)
   --memory MB       memory in MiB (default: $MEMORY)
   --disk-size GB    disk size in GiB (default: $DISK_SIZE)
@@ -109,7 +110,7 @@ need_tools() {
 
 abs_path() {
   # echo the absolute path of $1 if it exists
-  readlink -f "$1" 2>/dev/null || return 1
+  [[ -f $1 ]] && readlink -f -- "$1" 2>/dev/null || return 1
 }
 
 # ---------------------------------------------------------------
@@ -171,6 +172,10 @@ parse_args() {
       -n)            NAME="${2:?}"; shift ;;
       -s)            ISO="${2:?}";  shift ;;
       -e)            SEED="${2:?}"; shift ;;
+      --initrd-inject) INJECT="${2:?}"; shift ;;
+      --kernel)        KERNEL="${2:?}"; shift ;;
+      --initrd)        INITRD="${2:?}"; shift ;;
+      --extra-args)    EXTRA="${2:?}"; shift ;;
       --vcpus)       VCPUS="${2:?}"; shift ;;
       --memory)      MEMORY="${2:?}"; shift ;;
       --disk-size)   DISK_SIZE="${2:?}"; shift ;;
@@ -216,7 +221,7 @@ action_detach() {
     if virsh --connect "$URI" detach-disk "$NAME" --config "$t" >/dev/null; then
       log "detached cdrom: $t"
     else
-      warn "failed to detach cdrom: $t"
+      die "failed to detach cdrom: $t"
     fi
   done
   log "done. The VM will boot from disk on the next start."
@@ -230,7 +235,7 @@ wait_for_landing() {
   local prev="" state
 
   while (( SECONDS < deadline )); do
-    state=$(virsh --connect "$URI" domstate "$NAME" 2>/dev/null || echo "unknown")
+    state=$(LC_ALL=C virsh --connect "$URI" domstate "$NAME" 2>/dev/null || echo "unknown")
     if [[ "$state" != "$prev" ]]; then
       log "state: $state"
       prev="$state"
@@ -251,7 +256,7 @@ detach_cdroms_of_running_vm() {
     if virsh --connect "$URI" detach-disk "$NAME" --config "$t" >/dev/null; then
       log "detached cdrom: $t"
     else
-      warn "failed to detach cdrom: $t (remove it manually: virsh detach-disk $NAME --config $t)"
+      die "failed to detach cdrom: $t (remove it manually: virsh detach-disk $NAME --config $t)"
     fi
   done
 }
@@ -259,14 +264,27 @@ detach_cdroms_of_running_vm() {
 action_auto() {
   [[ -n "$NAME" ]] || die "--auto requires -n NAME"
   [[ -n "$ISO"  ]] || die "--auto requires -s INSTALLER.iso"
-  [[ -n "$SEED" ]] || die "--auto requires -e SEED.iso (generate it with native/answer.sh)"
-
+  local iso answer
+  local -a media
+  iso=$(abs_path "$ISO") || die "installer ISO not found: $ISO"
+  [[ $iso != *,* ]] || die 'commas are unsupported in ISO paths'
+  if [[ -n $INJECT ]]; then
+    [[ -z $SEED ]] || die 'choose either -e or --initrd-inject'
+    for item in "$KERNEL" "$INITRD"; do
+      [[ $item =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ && $item != *..* ]] || die 'expected relative --kernel and --initrd paths'
+    done
+    answer=$(abs_path "$INJECT") || die "missing injection: $INJECT"
+    media=(--location "$iso,kernel=$KERNEL,initrd=$INITRD" --initrd-inject "$answer")
+    if [[ -n $EXTRA ]]; then media+=(--extra-args "$EXTRA"); fi
+  else
+    [[ -n $SEED ]] || die '--auto requires -e SEED.iso or --initrd-inject'
+    [[ -z $KERNEL$INITRD$EXTRA ]] || die 'direct boot options require --initrd-inject'
+    answer=$(abs_path "$SEED") || die "seed ISO not found: $SEED"
+    [[ $answer != *,* ]] || die 'commas are unsupported in seed paths'
+    media=(--cdrom "$iso" --disk "path=$answer,device=cdrom")
+  fi
   need_root
   need_tools
-
-  local iso seed
-  iso=$(abs_path "$ISO")  || die "installer ISO not found: $ISO"
-  seed=$(abs_path "$SEED") || die "seed ISO not found: $SEED"
 
   mkdir -p "$DISK_DIR"
   local disk="$DISK_DIR/$NAME.qcow2"
@@ -281,25 +299,25 @@ action_auto() {
 
   log "creating VM: name=$NAME vcpus=$VCPUS memory=${MEMORY}MiB disk=${DISK_SIZE}GiB"
   log "installer: $iso"
-  log "seed:      $seed"
+  log "answer:    $answer"
 
   local -a cmd=(virt-install
     --connect "$URI"
     --name "$NAME"
     --vcpus "$VCPUS"
     --memory "$MEMORY"
-    --disk "path=$disk,format=qcow2,size=$DISK_SIZE"
-    --cdrom "$iso"
-    --disk "path=$seed,device=cdrom"
+    --disk "path=$disk,format=qcow2,bus=virtio,size=$DISK_SIZE"
+    "${media[@]}"
+    --noreboot
     --network "$NETWORK"
     --graphics spice
-    --console pty,target_type=serial
-    --osinfo detect=on,require=off
+    --console "pty,target_type=serial"
+    --osinfo "detect=on,require=off"
     --noautoconsole
   )
 
   [[ $UEFI -eq 1 ]] && cmd+=(--boot uefi)
-  [[ $TPM  -eq 1 ]] && cmd+=(--tpm backend.type=emulator,backend.version=2.0,model=tpm-crb)
+  [[ $TPM  -eq 1 ]] && cmd+=(--tpm "backend.type=emulator,backend.version=2.0,model=tpm-crb")
 
   log "starting installation..."
   "${cmd[@]}"
@@ -321,6 +339,7 @@ Check the console to see what happened:
     detach_cdroms_of_running_vm
   fi
 
+  if [[ $KEEP_CDROMS -eq 1 ]]; then return 0; fi
   if [[ $NO_START -eq 1 ]]; then
     log "done. Start the VM manually: virsh --connect $URI start $NAME"
   else
@@ -368,12 +387,12 @@ action_manual() {
     --disk "path=$iso,device=cdrom,boot.order=1"
     --network "$NETWORK"
     --graphics spice
-    --console pty,target_type=serial
-    --osinfo detect=on,require=off
+    --console "pty,target_type=serial"
+    --osinfo "detect=on,require=off"
   )
 
   [[ $UEFI -eq 1 ]] && cmd+=(--boot uefi)
-  [[ $TPM  -eq 1 ]] && cmd+=(--tpm backend.type=emulator,backend.version=2.0,model=tpm-crb)
+  [[ $TPM  -eq 1 ]] && cmd+=(--tpm "backend.type=emulator,backend.version=2.0,model=tpm-crb")
 
   log "starting VM - the console is yours now (Ctrl+] to detach)"
   "${cmd[@]}"
@@ -407,4 +426,3 @@ main() {
 }
 
 main "$@"
-

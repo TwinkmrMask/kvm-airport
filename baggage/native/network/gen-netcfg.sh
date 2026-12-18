@@ -9,8 +9,8 @@ source "$HERE/gen-network.sh"
 usage() {
     cat <<'HELP'
 Usage:
-  gen-preseed.sh -i IPv4/PREFIX -g GW [-d DNS,...] [-I IFACE] [-o FILE]
-  gen-preseed.sh --dhcp [-I IFACE] [-o FILE]
+  gen-netcfg.sh -i IPv4/PREFIX -g GW [-d DNS,...] [-I IFACE] [-o FILE]
+  gen-netcfg.sh --dhcp [-I IFACE] [-o FILE]
 
 Generate only d-i netcfg/* answers for inclusion in preseed.cfg.
 -I omitted: auto. DNS omitted in static mode: gateway. IPv4 only.

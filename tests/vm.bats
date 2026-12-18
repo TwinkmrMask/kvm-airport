@@ -27,3 +27,33 @@ SH
   [ "$status" -eq 0 ]; [ "$(cat detached)" = $'sda\nsdb' ]
 }
 
+
+@test "runway: direct boot injects the named file and detaches before first disk boot" {
+  needs_root
+  echo test > preseed.cfg
+  stub "$BIN/virt-install" <<'SH'
+printf '%s\n' "$@" > "$WORK/virt.args"
+SH
+  stub "$BIN/virsh" <<'SH'
+case $3 in
+  dominfo) exit 1 ;;
+  domstate) echo 'shut off' ;;
+  domblklist) echo 'file cdrom sda installer.iso' ;;
+  detach-disk|start) echo "$3" >> "$WORK/order" ;;
+  *) exit 97 ;;
+esac
+SH
+  run "$V" --auto -n vm-01 -s "$ISO" --initrd-inject "$WORK/preseed.cfg" \
+    --kernel install.amd/vmlinuz --initrd install.amd/initrd.gz --extra-args 'auto=true priority=critical ---'
+  [ "$status" -eq 0 ]
+  grep -Fx -- '--location' virt.args
+  grep -Fx "$ISO,kernel=install.amd/vmlinuz,initrd=install.amd/initrd.gz" virt.args
+  grep -Fx "$WORK/preseed.cfg" virt.args
+  grep -F 'bus=virtio' virt.args
+  grep -Fx 'auto=true priority=critical ---' virt.args
+  [ "$(cat order)" = $'detach-disk\nstart' ]
+  ! grep -Fx -- '--cdrom' virt.args
+}
+@test "runway: seed and injection are mutually exclusive" {
+  fails_with 'choose either' "$V" --auto -n vm-01 -s "$ISO" -e seed.iso --initrd-inject preseed.cfg
+}

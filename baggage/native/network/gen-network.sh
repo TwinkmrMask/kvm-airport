@@ -123,7 +123,7 @@ Usage:
   gen-network.sh --format netplan --dhcp [--standalone] [-o FILE]
 
 Default --format auto: inspect -s ISO and dispatch to the matching generator.
-Debian Installer netcfg -> gen-preseed.sh, automatically; no --format needed.
+Debian Installer netcfg -> gen-netcfg.sh, automatically; no --format needed.
 --format cloud-init remains an alias for auto for existing callers.
 --format preseed: Debian Installer netcfg fragment, no detector or root needed.
 --format netplan: explicit YAML v2 generation, no detector or ISO required.
@@ -147,7 +147,7 @@ HELP
     here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
     if [[ "$FORMAT" == auto || "$FORMAT" == cloud-init ]]; then
         [[ -n "$ISO" ]] || net_die '-s ISO is required for detection'
-        detector="$here/detect-stack.sh"
+        detector="$here/detect-network.sh"
         [[ -r "$detector" ]] || net_die "missing sibling: $detector"
         local cache="${KVM_AIRPORT_CACHE:-/var/cache/kvm-airport}"
         args=( -s "$ISO" -c "$cache" )
@@ -171,12 +171,15 @@ HELP
     elif [[ "$FORCE" == yes ]]; then
         net_die '-f is only valid with automatic ISO detection'
     fi
+    if [[ "$FORMAT" == cloud-init && ( "$stack" == netcfg || "$stack" == ifupdown ) ]]; then
+        net_die "cannot pack $stack as cloud-init network-config"
+    fi
     if [[ "$FORMAT" == preseed || "$stack" == netcfg || "$stack" == ifupdown ]]; then
         [[ -z "$VERSION$RENDERER" && "$STANDALONE" == no ]] \
             || net_die 'Netplan options cannot be used with netcfg/preseed or ifupdown'
     fi
     if [[ "$FORMAT" == preseed || "$stack" == netcfg ]]; then
-        child=( bash "$here/gen-preseed.sh" )
+        child=( bash "$here/gen-netcfg.sh" )
     elif [[ "$stack" == ifupdown ]]; then
         # Compatibility branch. Native ENI is not Netplan or preseed.
         [[ -n "$IFACE" ]] || net_die 'ifupdown requires -I IFACE'

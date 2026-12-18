@@ -15,7 +15,7 @@ say() { printf '%s\n' "$*" >&2; }
 usage() {
     cat <<'HELP'
 Usage:
-  gen-debian-answer.sh -n NAME -H HASH [-w NETCFG_PATH] -o OUT [OPTIONS]
+  gen-preseed.sh -n NAME -H HASH [-w NETCFG_PATH] -o OUT [OPTIONS]
 
   -n NAME              Hostname (single DNS label).
   -H HASH              SHA-512 crypt password hash ($6$...), never plaintext.

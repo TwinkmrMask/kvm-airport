@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# baggage/native/gen-networks/detect-stack.sh — kvm-airport
+# baggage/native/network/detect-network.sh — kvm-airport
 # Inspect ISO contents: Debian Installer netcfg or a live network stack.
 # Never guess from the distribution name or ISO filename.
 # Netplan is a configuration interface and takes precedence over its renderers.
@@ -8,7 +8,7 @@
 # Symlinks are resolved within the inspected root, never against the host root.
 # This detects the LIVE environment, not packages selected for a future install.
 # netcfg is an installer mechanism, NOT a service of the future installed OS.
-# Confirm it in initrd; the coordinator then invokes gen-preseed.sh automatically.
+# Confirm it in initrd; the coordinator then invokes gen-netcfg.sh automatically.
 # Probe all *.squashfs / squashfs.img files, plus nested LiveOS/rootfs.img.
 # Probe initrd*/initramfs* using host lsinitramfs (no extraction or guest execution).
 # Mixed/conflicting mechanisms are rejected, never selected arbitrarily.
@@ -25,10 +25,10 @@ CACHE_DIR="${KVM_AIRPORT_CACHE:-/var/cache/kvm-airport}"
 
 usage(){
     cat <<EOF
-detect-stack.sh — detect the network stack inside an installer ISO
+detect-network.sh — detect the network stack inside an installer ISO
 
 Usage:
-  sudo detect-stack.sh -s INSTALLER.iso [--detect-only] [-f] [-c DIR]
+  sudo detect-network.sh -s INSTALLER.iso [--detect-only] [-f] [-c DIR]
 
   -s PATH        installer ISO (never modified)
   --detect-only  print the findings, change nothing (except the cache)
@@ -50,7 +50,7 @@ umount_detach() {
     local m="$1" attempt
     for attempt in 1 2 3; do
         if umount "$m" 2>/dev/null; then return 0; fi
-        sleep 1
+        if ((attempt < 3)); then sleep 1; fi
     done
     if umount -l "$m" 2>/dev/null; then
         say "lazy-detached (was busy): $m"
@@ -390,12 +390,12 @@ load_cache() {
 
 # --- CLI ------------------------------------------------------------------------------------
 
-ISO="" DETECT_ONLY="no" FORCE="no"
+ISO="" FORCE="no"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -s) need_arg "$@"; ISO="$2"; shift 2 ;;
-        --detect-only) DETECT_ONLY="yes"; shift ;;
+        --detect-only) shift ;;
         -f) FORCE="yes"; shift ;;
         -c) need_arg "$@"; CACHE_DIR="$2"; shift 2 ;;
         -h|--help) usage ;;
